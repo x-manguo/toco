@@ -372,6 +372,7 @@ class ReadonlyTools:
         *,
         media_id: str | None = None,
         timeout_s: float = DEFAULT_TIMEOUT_S,
+        allow_host_clock: bool = True,
     ) -> ResultEnvelope:
         """Execute isolated read-only Python for exact arithmetic, date math, and lossless image/color analysis.
 
@@ -405,7 +406,12 @@ class ReadonlyTools:
                         except Exception:
                             img = None
 
-                sb = execute_python_sandbox(code, image=img, timeout_s=timeout_s)
+                sb = execute_python_sandbox(
+                    code,
+                    image=img,
+                    timeout_s=timeout_s,
+                    allow_host_clock=allow_host_clock,
+                )
                 out_media_id: str | None = None
                 out_media_path: str | None = None
                 if sb.out_image is not None:

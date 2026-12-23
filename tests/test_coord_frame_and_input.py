@@ -625,6 +625,21 @@ def test_vertex_agent_preserves_clipboard_and_slider_hint(tmp_path: Path):
             ("set", "2023_09_08_note.txt"),
             ("set", "SECRET_CLIP_ILRmaKdNIH"),
         ]
+
+        # AndroidWorld run_python blocks host wall-clock reads while keeping date arithmetic working,
+        # and tool description accurately lists preloaded helpers & out_img.
+        py_desc = decls_no_clip["run_python"]
+        for tok in ("`Image`", "`np`", "norm_to_px", "px_to_norm", "out_img", "host wall clock"):
+            assert tok in py_desc, f"AndroidWorld run_python description missing {tok}"
+        resp_clock, _ = agent._dispatch_tool("run_python", {"code": "result = str(datetime.date.today())"})
+        assert resp_clock["ok"] is False
+        assert "Host wall clock is disabled" in str(resp_clock.get("data", {}).get("error", ""))
+        resp_arith, _ = agent._dispatch_tool(
+            "run_python",
+            {"code": "result = (datetime.date(2023, 10, 15) + datetime.timedelta(days=5)).isoformat()"},
+        )
+        assert resp_arith["ok"] is True
+        assert resp_arith["data"]["result"] == "2023-10-20"
     finally:
         rt.close()
 

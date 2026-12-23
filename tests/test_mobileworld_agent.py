@@ -695,6 +695,7 @@ def test_model_profile_isolation_and_fullscreen_coord_frame_fallback():
     from benchmarks.mobileworld.toco_mw_agent import (
         MW_SYSTEM_INSTRUCTION,
         TocoMobileWorldAgent,
+        build_mw_system_instruction,
         resolve_model_profile,
     )
 
@@ -739,16 +740,34 @@ def test_model_profile_isolation_and_fullscreen_coord_frame_fallback():
 
     img = Image.new("RGB", (1080, 2400), (255, 255, 255))
 
-    # Flagship model gets exact unmodified MW_SYSTEM_INSTRUCTION
+    # Flagship model with locator enabled gets exact unmodified MW_SYSTEM_INSTRUCTION
+    g4_loc = TocoMobileWorldAgent(
+        model_name="gemini-4-hydrogen",
+        llm_client=CaptureLLM(),  # type: ignore[arg-type]
+        decision_client=object(),  # type: ignore[arg-type]
+    )
+    g4_loc.initialize("Test")
+    _, act_g4_loc = g4_loc.predict({"screenshot": img})
+    assert seen_sys[-1] == MW_SYSTEM_INSTRUCTION
+    assert act_g4_loc.model_dump(exclude_none=True)["action_type"] == "click"
+    g4_loc.done()
+
+    # Flagship pure-Hydrogen model (decision_client=None) hides Decision-1/locate cleanly
     g4 = TocoMobileWorldAgent(model_name="gemini-4-hydrogen", llm_client=CaptureLLM())  # type: ignore[arg-type]
     g4.initialize("Test")
     _, act_g4 = g4.predict({"screenshot": img})
-    assert seen_sys[-1] == MW_SYSTEM_INSTRUCTION
+    assert seen_sys[-1] == build_mw_system_instruction(enable_decision_locator=False)
+    assert "Decision-1" not in seen_sys[-1]
+    assert "locate(" not in seen_sys[-1]
     assert act_g4.model_dump(exclude_none=True)["action_type"] == "click"
     g4.done()
 
     # Flash-lite model automatically gets its dedicated guardrail overlay + full-frame coord fallback works
-    fl = TocoMobileWorldAgent(model_name="gemini-3.5-flash-lite", llm_client=CaptureLLM())  # type: ignore[arg-type]
+    fl = TocoMobileWorldAgent(
+        model_name="gemini-3.5-flash-lite",
+        llm_client=CaptureLLM(),  # type: ignore[arg-type]
+        decision_client=object(),  # type: ignore[arg-type]
+    )
     fl.initialize("Test")
     pred_fl, act_fl = fl.predict({"screenshot": img})
     assert seen_sys[-1].startswith(MW_SYSTEM_INSTRUCTION.rstrip())
@@ -1373,5 +1392,34 @@ def test_vertex_proxy_fail_closed_and_temp_vertex_isolation(monkeypatch):
     monkeypatch.setenv("TOCO_VERTEX_PROXY_URL", proxy)
     with pytest.raises(TocoValidationError, match="must be set together"):
         mw._get_shared_clients(model_name="gemini-3.5-flash-lite")
+
+
+def test_mw_pure_hydrogen_hides_locate_and_documents_run_python_contract():
+    pytest.importorskip("requests")
+    from benchmarks.mobileworld.toco_mw_agent import build_mw_tool_declarations
+
+    # With locator enabled (default): locate & visual_appearance present
+    decls_on = {d["name"]: d for d in build_mw_tool_declarations()[0]["functionDeclarations"]}
+    assert "locate" in decls_on
+    assert "visual_appearance" in decls_on["tap"]["parameters"]["properties"]
+
+    # Pure-Hydrogen mode (enable_decision_locator=False): locate & Decision-1 params omitted
+    decls_off = {
+        d["name"]: d
+        for d in build_mw_tool_declarations(enable_decision_locator=False)[0]["functionDeclarations"]
+    }
+    assert "locate" not in decls_off
+    for act in ("tap", "double_tap", "long_press"):
+        props = decls_off[act]["parameters"]["properties"]
+        assert set(props.keys()) == {"x", "y", "coord_frame"}
+        assert decls_off[act]["parameters"].get("required") == ["x", "y"]
+        assert "Decision-1" not in decls_off[act]["description"]
+
+    # run_python declaration accurately documents outputs and preloaded names
+    py_desc = decls_off["run_python"]["description"]
+    for token in ("print(...)", "result = ...", "out_img", "`Image`", "sample_hex", "rgb_distance", "norm_to_px", "px_to_norm"):
+        assert token in py_desc, f"run_python description missing {token}"
+    assert "statistics, PIL, np" not in py_desc
+
 
 

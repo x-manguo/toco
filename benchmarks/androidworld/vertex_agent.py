@@ -281,10 +281,13 @@ def build_vertex_tool_declarations(
                 {
                     "name": "run_python",
                     "description": (
-                        "Read-only: isolated Python computation & image-analysis sandbox (no network/disk/shell). "
-                        "Pre-injected: lossless PIL `img`, `sample_rgb(x,y)`, `sample_hex(x,y)`, `rgb_distance(c1,c2)`, "
-                        "`crop_norm(x0,y0,x1,y1)`, plus `math`, `statistics`, `Decimal`, `datetime`, `calendar`, `re`, `json`, `itertools`. "
-                        "Assign `result` or `print(...)` to inspect output."
+                        "Read-only: isolated Python computation & image-analysis sandbox (no network/disk/shell; "
+                        "host wall clock disabled — infer dates from the device screen). "
+                        "Pre-injected: lossless PIL `img` (plus `Image`, `ImageDraw`, `ImageStat`, `ImageChops`, "
+                        "`ImageFilter`, `ImageOps`), `np`, `[0..1000]` helpers (`norm_to_px`, `px_to_norm`, "
+                        "`crop_norm`, `sample_rgb`, `sample_hex`, `rgb_distance`), plus `math`, `statistics`, "
+                        "`Decimal`, `datetime`, `calendar`, `re`, `json`, `collections`, `itertools`, `colorsys`. "
+                        "Assign `result` or `print(...)` to inspect output (optionally assign a PIL Image to `out_img` to return an image)."
                     ),
                     "parameters": {
                         "type": "OBJECT",
@@ -617,6 +620,7 @@ class TocoVertexAgent:
                     str(args["code"]),
                     media_id=args.get("media_id"),
                     timeout_s=5.0,
+                    allow_host_clock=False,
                 )
             elif name == "touch_down":
                 loc = _build_locator_from_args(args)

@@ -180,6 +180,22 @@ MW_SYSTEM_INSTRUCTION = """You are Toco, an expert autonomous Android GUI agent 
 - Call `finish_task(status="completed", summary=..., answer=...)` ONLY AFTER visually verifying that every requirement is completely satisfied. Populate `answer` ONLY when the goal explicitly asks for a text answer (preserving exact table/list entries unless asked to translate or convert, and strictly following any requested output format); leave `answer` omitted/empty on action-only tasks.
 """
 
+def build_mw_system_instruction(*, enable_decision_locator: bool = True) -> str:
+    """Return the shared MobileWorld system prompt, hiding Decision-1 / `locate` when no locator is configured."""
+    if enable_decision_locator:
+        return MW_SYSTEM_INSTRUCTION
+    return (
+        MW_SYSTEM_INSTRUCTION.replace(
+            "   - Pass normalized `(x, y)` directly when the target is visually clear; OR pass `visual_appearance` + `relative_anchor` to use the visual localization model (`Decision-1`).\n",
+            "   - Pass normalized `(x, y)` directly when the target is visually clear.\n",
+        )
+        .replace(
+            "   - `locate(visual_appearance, relative_anchor)`: locate a target visually without clicking it.\n",
+            "",
+        )
+    )
+
+
 # Optional per-model guardrail overlays kept strictly separate from the shared prompt so
 # flagship models receive zero redundant hints and each lightweight model gets only the
 # exact quirks observed for that model family (easily removed when a model upgrades).
@@ -375,8 +391,33 @@ def build_mw_tool_declarations(
     enable_user_interaction: bool = False,
     mcp_tools: list[dict[str, Any]] | None = None,
     roadbook_names: list[str] | None = None,
+    enable_decision_locator: bool = True,
 ) -> list[dict[str, Any]]:
     """Build Gemini FunctionDeclarations tailored cleanly to MobileWorld + Toco read-only helpers."""
+    coord_props: dict[str, Any] = {
+        "x": {"type": "NUMBER"},
+        "y": {"type": "NUMBER"},
+        "coord_frame": {"type": "STRING"},
+    }
+    tap_props = (
+        {
+            **coord_props,
+            "visual_appearance": {"type": "STRING"},
+            "relative_anchor": {"type": "STRING"},
+            "click_target_hint": {"type": "STRING"},
+        }
+        if enable_decision_locator
+        else dict(coord_props)
+    )
+    dt_lp_props = (
+        {
+            **coord_props,
+            "visual_appearance": {"type": "STRING"},
+            "relative_anchor": {"type": "STRING"},
+        }
+        if enable_decision_locator
+        else dict(coord_props)
+    )
     decls: list[dict[str, Any]] = [
         {
             "name": "tap",
@@ -384,45 +425,39 @@ def build_mw_tool_declarations(
                 "Tap a UI element. Pass normalized (x, y) in [0..1000] (optionally with `coord_frame` "
                 "set to a `crop_zoom` screenshot_id), OR pass `visual_appearance` + `relative_anchor` "
                 "to locate visually via Decision-1."
+                if enable_decision_locator
+                else "Tap a UI element using normalized (x, y) in [0..1000] (optionally with `coord_frame` set to a `crop_zoom` screenshot_id)."
             ),
             "parameters": {
                 "type": "OBJECT",
-                "properties": {
-                    "x": {"type": "NUMBER"},
-                    "y": {"type": "NUMBER"},
-                    "coord_frame": {"type": "STRING"},
-                    "visual_appearance": {"type": "STRING"},
-                    "relative_anchor": {"type": "STRING"},
-                    "click_target_hint": {"type": "STRING"},
-                },
+                "properties": tap_props,
+                **({} if enable_decision_locator else {"required": ["x", "y"]}),
             },
         },
         {
             "name": "double_tap",
-            "description": "Double-tap a UI element using normalized (x, y) [0..1000] (optional coord_frame) or visual_appearance+relative_anchor.",
+            "description": (
+                "Double-tap a UI element using normalized (x, y) [0..1000] (optional coord_frame) or visual_appearance+relative_anchor."
+                if enable_decision_locator
+                else "Double-tap a UI element using normalized (x, y) in [0..1000] (optional coord_frame)."
+            ),
             "parameters": {
                 "type": "OBJECT",
-                "properties": {
-                    "x": {"type": "NUMBER"},
-                    "y": {"type": "NUMBER"},
-                    "coord_frame": {"type": "STRING"},
-                    "visual_appearance": {"type": "STRING"},
-                    "relative_anchor": {"type": "STRING"},
-                },
+                "properties": dt_lp_props,
+                **({} if enable_decision_locator else {"required": ["x", "y"]}),
             },
         },
         {
             "name": "long_press",
-            "description": "Long-press (~1s) a UI element for context menus or multi-select using normalized (x, y) [0..1000] (optional coord_frame) or visual_appearance+relative_anchor.",
+            "description": (
+                "Long-press (~1s) a UI element for context menus or multi-select using normalized (x, y) [0..1000] (optional coord_frame) or visual_appearance+relative_anchor."
+                if enable_decision_locator
+                else "Long-press (~1s) a UI element for context menus or multi-select using normalized (x, y) in [0..1000] (optional coord_frame)."
+            ),
             "parameters": {
                 "type": "OBJECT",
-                "properties": {
-                    "x": {"type": "NUMBER"},
-                    "y": {"type": "NUMBER"},
-                    "coord_frame": {"type": "STRING"},
-                    "visual_appearance": {"type": "STRING"},
-                    "relative_anchor": {"type": "STRING"},
-                },
+                "properties": dt_lp_props,
+                **({} if enable_decision_locator else {"required": ["x", "y"]}),
             },
         },
         {
@@ -525,9 +560,11 @@ def build_mw_tool_declarations(
             "name": "run_python",
             "description": (
                 "Read-only: pure in-memory host Python sandbox ONLY (NO phone filesystem, open(), os, subprocess, "
-                "or shell access; preloaded: math, datetime, calendar, re, json, statistics, PIL, np, `img`, "
-                "`sample_rgb`, `crop_norm`). Use for exact arithmetic, totals, date math, filtering, or pixel color "
-                "inspection on the latest/specified screenshot."
+                "or shell access; host wall clock disabled — infer dates from the device screen). "
+                "Preloaded: lossless PIL `img` (plus `Image`, `ImageDraw`, `ImageStat`, `ImageChops`, `ImageFilter`, `ImageOps`), "
+                "`np`, `math`, `statistics`, `Decimal`, `datetime`, `calendar`, `re`, `json`, `collections`, `itertools`, "
+                "`colorsys`, and `[0..1000]` helpers (`norm_to_px`, `px_to_norm`, `crop_norm`, `sample_rgb`, `sample_hex`, `rgb_distance`). "
+                "Use `print(...)` or assign `result = ...` to inspect output (optionally assign a PIL Image to `out_img` to return a visual image)."
             ),
             "parameters": {
                 "type": "OBJECT",
@@ -538,19 +575,25 @@ def build_mw_tool_declarations(
                 "required": ["code"],
             },
         },
-        {
-            "name": "locate",
-            "description": "Read-only: visually locate a UI element via Decision-1 without clicking it.",
-            "parameters": {
-                "type": "OBJECT",
-                "properties": {
-                    "visual_appearance": {"type": "STRING"},
-                    "relative_anchor": {"type": "STRING"},
-                    "click_target_hint": {"type": "STRING"},
-                },
-                "required": ["visual_appearance", "relative_anchor"],
-            },
-        },
+        *(
+            [
+                {
+                    "name": "locate",
+                    "description": "Read-only: visually locate a UI element via Decision-1 without clicking it.",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "visual_appearance": {"type": "STRING"},
+                            "relative_anchor": {"type": "STRING"},
+                            "click_target_hint": {"type": "STRING"},
+                        },
+                        "required": ["visual_appearance", "relative_anchor"],
+                    },
+                }
+            ]
+            if enable_decision_locator
+            else []
+        ),
         {
             "name": "finish_task",
             "description": (
@@ -702,7 +745,28 @@ class TocoMobileWorldAgent(_mw_base.MCPAgent):
             if enable_user_interaction is not None
             else os.environ.get("TOCO_MW_ENABLE_USER_INTERACTION", "0") == "1"
         )
-        sys_blocks = [MW_SYSTEM_INSTRUCTION.rstrip()]
+        env_keep = os.environ.get("TOCO_MW_KEEP_RECENT_IMAGES", "").strip()
+        self.keep_recent_images = max(2, int(env_keep) if env_keep else int(keep_recent_images))
+
+        if llm_client is not None:
+            self._llm = llm_client
+            self._decision_client = decision_client
+        else:
+            self._llm, self._decision_client = _get_shared_clients(
+                model_name=model_name,
+                llm_base_url=llm_base_url,
+                api_key=api_key,
+                thinking_level=thinking_level,
+                keys_file=keys_file,
+            )
+
+        self._locator = (
+            Decision1LocatorBackend(self._decision_client)
+            if self._decision_client is not None
+            else None
+        )
+        base_sys = build_mw_system_instruction(enable_decision_locator=self._locator is not None)
+        sys_blocks = [base_sys.rstrip()]
         if self._enable_user_interaction:
             sys_blocks.append(
                 "- If `ask_user` is available and essential user-specific information is genuinely missing and "
@@ -735,27 +799,7 @@ class TocoMobileWorldAgent(_mw_base.MCPAgent):
                     "Always trust the live screenshot if anything differs."
                 )
         self._system_instruction = (
-            "\n\n".join(sys_blocks) + "\n" if len(sys_blocks) > 1 else MW_SYSTEM_INSTRUCTION
-        )
-        env_keep = os.environ.get("TOCO_MW_KEEP_RECENT_IMAGES", "").strip()
-        self.keep_recent_images = max(2, int(env_keep) if env_keep else int(keep_recent_images))
-
-        if llm_client is not None:
-            self._llm = llm_client
-            self._decision_client = decision_client
-        else:
-            self._llm, self._decision_client = _get_shared_clients(
-                model_name=model_name,
-                llm_base_url=llm_base_url,
-                api_key=api_key,
-                thinking_level=thinking_level,
-                keys_file=keys_file,
-            )
-
-        self._locator = (
-            Decision1LocatorBackend(self._decision_client)
-            if self._decision_client is not None
-            else None
+            "\n\n".join(sys_blocks) + "\n" if len(sys_blocks) > 1 else base_sys
         )
         self._tmp_dir: Path | None = None
         self._tmp_finalizer: weakref.finalize | None = None
@@ -785,6 +829,7 @@ class TocoMobileWorldAgent(_mw_base.MCPAgent):
             enable_user_interaction=self._enable_user_interaction,
             mcp_tools=self.tools if self.tools else None,
             roadbook_names=self._roadbook_names or None,
+            enable_decision_locator=self._locator is not None,
         )
 
     def reset(self) -> None:
@@ -1123,6 +1168,7 @@ class TocoMobileWorldAgent(_mw_base.MCPAgent):
                 enable_user_interaction=self._enable_user_interaction,
                 mcp_tools=self.tools if self.tools else None,
                 roadbook_names=self._roadbook_names or None,
+                enable_decision_locator=self._locator is not None,
             )
         media = self._ensure_media()
         self._step_idx += 1
