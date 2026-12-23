@@ -27,8 +27,8 @@ from toco.core.types import (
     DeviceNotFoundError,
     TocoValidationError,
 )
-from toco.devices.adb.bridge import ClipboardBridgeClient
 from toco.devices.base import DeviceDriver
+from toco.devices.bridge import ClipboardBridgeClient
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
@@ -147,6 +147,8 @@ class _ActiveAdbTouch:
     touch_id: str
     x_px: int
     y_px: int
+    screen_x_px: int
+    screen_y_px: int
     started_at: float
     last_move_at: float
     ttl_ms: int
@@ -164,11 +166,20 @@ class AdbDriver(DeviceDriver):
         preferred_model: str = "Pixel_8a",
         bridge: ClipboardBridgeClient | None = None,
         command_timeout_s: float = 20.0,
+        uvc_device_index: int | None = None,
+        uvc_calib_file: Path | None = None,
     ):
         self._preferred_serial = serial
         self._preferred_model = preferred_model
         self._bridge = bridge
         self._command_timeout_s = float(command_timeout_s)
+        self._uvc_device_index = uvc_device_index
+        self._uvc_calib_file = uvc_calib_file
+        self._uvc_profile: Any | None = None
+        self._uvc: Any | None = None
+        self._uvc_lock = threading.Lock()
+        self._phys_w: int = 1080
+        self._phys_h: int = 2400
         self._identity: DeviceIdentity | None = None
         self._serial: str | None = None
         self._touch_lock = threading.RLock()
@@ -210,6 +221,13 @@ class AdbDriver(DeviceDriver):
             logical_id, physical_id, w_s, h_s = internal.groups()
             w, h = int(w_s), int(h_s)
 
+        self._phys_w, self._phys_h = w, h
+        screen_w, screen_h = w, h
+        if self._uvc_device_index is not None:
+            prof = self._load_uvc_profile()
+            screen_w = max(1, int(prof.crop_x1) - int(prof.crop_x0))
+            screen_h = max(1, int(prof.crop_y1) - int(prof.crop_y0))
+
         caps = [
             DeviceCapability.SCREENSHOT,
             DeviceCapability.TAP,
@@ -231,11 +249,55 @@ class AdbDriver(DeviceDriver):
             android_version=android_ver,
             logical_display_id=logical_id,
             physical_display_id=physical_id,
-            screen_width=w,
-            screen_height=h,
+            screen_width=screen_w,
+            screen_height=screen_h,
             capabilities=caps,
         )
         return self._identity
+
+    def _load_uvc_profile(self) -> Any:
+        if self._uvc_profile is None:
+            from toco.devices.hardware.calibration import CalibrationProfile
+
+            if self._uvc_calib_file and Path(self._uvc_calib_file).is_file():
+                self._uvc_profile = CalibrationProfile.load(Path(self._uvc_calib_file))
+            else:
+                self._uvc_profile = CalibrationProfile.for_pixel8a_external()
+        return self._uvc_profile
+
+    def _ensure_uvc(self) -> Any:
+        with self._uvc_lock:
+            if self._uvc is None:
+                from toco.devices.hardware.uvc_capture import UvcFrameGrabber
+
+                prof = self._load_uvc_profile()
+                grabber = UvcFrameGrabber(
+                    device_index=self._uvc_device_index,
+                    profile=prof,
+                )
+                grabber.start()
+                self._uvc = grabber
+            return self._uvc
+
+    def _to_adb_px(self, x_px: float, y_px: float) -> tuple[int, int]:
+        """Map screenshot-space pixel coords (e.g. 486x1080 UVC crop) into ADB physical touch space (1080x2400)."""
+        if self._uvc_device_index is None:
+            return int(round(x_px)), int(round(y_px))
+        ident = self.connect()
+        sx = self._phys_w / float(max(1, ident.screen_width))
+        sy = self._phys_h / float(max(1, ident.screen_height))
+        ax = max(0, min(self._phys_w - 1, int(round(float(x_px) * sx))))
+        ay = max(0, min(self._phys_h - 1, int(round(float(y_px) * sy))))
+        return ax, ay
+
+    def close(self) -> None:
+        with self._uvc_lock:
+            if self._uvc is not None:
+                try:
+                    self._uvc.stop()
+                except Exception:
+                    pass
+                self._uvc = None
 
     def identity(self) -> DeviceIdentity:
         return self.connect()
@@ -244,18 +306,37 @@ class AdbDriver(DeviceDriver):
         if not self._serial:
             raise DeviceError("AdbDriver is not connected")
         t = self._command_timeout_s if timeout_s is None else float(timeout_s)
-        try:
-            proc = subprocess.run(
-                ["adb", "-s", self._serial, *(str(a) for a in args)],
-                capture_output=True,
-                timeout=t,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise DeviceError(f"ADB command timed out after {t}s: {args[0]}") from exc
-        if proc.returncode != 0:
+        transient_tokens = (
+            "not found",
+            "offline",
+            "closed",
+            "protocol fault",
+            "connection reset",
+            "broken pipe",
+            "cannot connect",
+        )
+        retry_delays = (0.4, 0.8)
+        last_err = ""
+        for attempt in range(len(retry_delays) + 1):
+            try:
+                proc = subprocess.run(
+                    ["adb", "-s", self._serial, *(str(a) for a in args)],
+                    capture_output=True,
+                    timeout=t,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise DeviceError(f"ADB command timed out after {t}s: {args[0]}") from exc
+            if proc.returncode == 0:
+                return proc.stdout
             err = proc.stderr.decode(errors="replace").strip()[:600]
+            last_err = err
+            low = err.lower()
+            is_transient = any(tok in low for tok in transient_tokens) and "unauthorized" not in low
+            if is_transient and attempt < len(retry_delays):
+                time.sleep(retry_delays[attempt])
+                continue
             raise DeviceError(f"ADB {args[0]} failed (rc={proc.returncode}): {err}")
-        return proc.stdout
+        raise DeviceError(f"ADB {args[0]} failed: {last_err}")
 
     def _shell(self, *args: object, timeout_s: float | None = None) -> str:
         cmd = " ".join(shlex.quote(str(a)) for a in args)
@@ -263,6 +344,10 @@ class AdbDriver(DeviceDriver):
 
     def screenshot(self) -> Image.Image:
         ident = self.connect()
+        if self._uvc_device_index is not None:
+            grabber = self._ensure_uvc()
+            return grabber.grab_image(crop_content=True, wait_fresh=True)
+
         if ident.physical_display_id:
             blob = self._adb("exec-out", "screencap", "-d", ident.physical_display_id, "-p")
         else:
@@ -316,11 +401,12 @@ class AdbDriver(DeviceDriver):
 
     def tap(self, x_px: int, y_px: int) -> None:
         ident = self.connect()
-        self._shell("input", "-d", ident.logical_display_id, "tap", int(round(x_px)), int(round(y_px)))
+        ax, ay = self._to_adb_px(x_px, y_px)
+        self._shell("input", "-d", ident.logical_display_id, "tap", ax, ay)
 
     def double_tap(self, x_px: int, y_px: int, *, interval_ms: int = 80) -> None:
         ident = self.connect()
-        x, y = int(round(x_px)), int(round(y_px))
+        x, y = self._to_adb_px(x_px, y_px)
         disp = ident.logical_display_id
         # Run both taps inside one adb shell call so the gap stays strictly under Android's 300ms double-tap timeout
         extra_sleep = max(0.0, min(0.2, (float(interval_ms) - 60.0) / 1000.0))
@@ -332,14 +418,14 @@ class AdbDriver(DeviceDriver):
 
     def long_press(self, x_px: int, y_px: int, duration_ms: int = 800) -> None:
         ident = self.connect()
-        x, y = int(round(x_px)), int(round(y_px))
+        x, y = self._to_adb_px(x_px, y_px)
         dur = max(300, int(duration_ms))
         self._shell("input", "-d", ident.logical_display_id, "swipe", x, y, x, y, dur)
 
     def swipe(self, x1_px: int, y1_px: int, x2_px: int, y2_px: int, duration_ms: int = 350) -> None:
         ident = self.connect()
-        x1, y1 = int(round(x1_px)), int(round(y1_px))
-        x2, y2 = int(round(x2_px)), int(round(y2_px))
+        x1, y1 = self._to_adb_px(x1_px, y1_px)
+        x2, y2 = self._to_adb_px(x2_px, y2_px)
         dur = max(50, int(duration_ms))
         disp = ident.logical_display_id
 
@@ -412,6 +498,10 @@ class AdbDriver(DeviceDriver):
 
     def _atexit_cleanup(self) -> None:
         try:
+            self.close()
+        except Exception:
+            pass
+        try:
             if self._active_touch is not None:
                 self.touch_up(cancel=True)
         except Exception:
@@ -452,8 +542,10 @@ class AdbDriver(DeviceDriver):
                 return None
             return {
                 "touch_id": t.touch_id,
-                "x_px": t.x_px,
-                "y_px": t.y_px,
+                "x_px": t.screen_x_px,
+                "y_px": t.screen_y_px,
+                "adb_x_px": t.x_px,
+                "adb_y_px": t.y_px,
                 "move_count": t.move_count,
                 "ttl_ms": t.ttl_ms,
                 "held_ms": round((time.monotonic() - t.started_at) * 1000.0, 1),
@@ -462,12 +554,13 @@ class AdbDriver(DeviceDriver):
     def touch_down(self, x_px: int, y_px: int, *, ttl_ms: int = 60000) -> str:
         ident = self.connect()
         ttl = max(1500, min(180000, int(ttl_ms)))
-        x, y = int(round(x_px)), int(round(y_px))
+        sx_in, sy_in = int(x_px), int(y_px)
+        x, y = self._to_adb_px(sx_in, sy_in)
         with self._touch_lock:
             if self._active_touch is not None:
                 raise DeviceBusyError(
                     f"Touch stream {self._active_touch.touch_id!r} is already active at "
-                    f"({self._active_touch.x_px}, {self._active_touch.y_px}). Call touch_up first."
+                    f"({self._active_touch.screen_x_px}, {self._active_touch.screen_y_px}). Call touch_up first."
                 )
             self._shell("input", "-d", ident.logical_display_id, "motionevent", "DOWN", x, y)
             now = time.monotonic()
@@ -476,6 +569,8 @@ class AdbDriver(DeviceDriver):
                 touch_id=touch_id,
                 x_px=x,
                 y_px=y,
+                screen_x_px=sx_in,
+                screen_y_px=sy_in,
                 started_at=now,
                 last_move_at=now,
                 ttl_ms=ttl,
@@ -494,7 +589,8 @@ class AdbDriver(DeviceDriver):
         step_delay_ms: int = 25,
     ) -> None:
         ident = self.connect()
-        tx, ty = int(round(x_px)), int(round(y_px))
+        sx_in, sy_in = int(x_px), int(y_px)
+        tx, ty = self._to_adb_px(sx_in, sy_in)
         n_steps = max(1, min(12, int(steps)))
         delay_s = max(0.0, min(0.2, int(step_delay_ms) / 1000.0))
         with self._touch_lock:
@@ -514,6 +610,8 @@ class AdbDriver(DeviceDriver):
             self._adb("shell", " && ".join(cmds))
             t.x_px = tx
             t.y_px = ty
+            t.screen_x_px = sx_in
+            t.screen_y_px = sy_in
             t.last_move_at = time.monotonic()
             t.move_count += n_steps
             self._arm_touch_ttl(t)
@@ -537,11 +635,13 @@ class AdbDriver(DeviceDriver):
             if t is None or t.touch_id != touch_id:
                 raise DeviceError(f"No active touch stream matching touch_id={touch_id!r}")
             cur_x, cur_y = t.x_px, t.y_px
+            last_raw_x, last_raw_y = t.screen_x_px, t.screen_y_px
             cmds: list[str] = []
             total_moves = 0
             disp = shlex.quote(ident.logical_display_id)
             for seg_idx, (raw_x, raw_y) in enumerate(points_px):
-                tx, ty = int(round(raw_x)), int(round(raw_y))
+                last_raw_x, last_raw_y = int(raw_x), int(raw_y)
+                tx, ty = self._to_adb_px(last_raw_x, last_raw_y)
                 for i in range(1, n_steps + 1):
                     frac = i / float(n_steps)
                     ix = int(round(cur_x + (tx - cur_x) * frac))
@@ -556,6 +656,8 @@ class AdbDriver(DeviceDriver):
             self._adb("shell", " && ".join(cmds), timeout_s=max(self._command_timeout_s, 30.0))
             t.x_px = cur_x
             t.y_px = cur_y
+            t.screen_x_px = last_raw_x
+            t.screen_y_px = last_raw_y
             t.last_move_at = time.monotonic()
             t.move_count += total_moves
             self._arm_touch_ttl(t)
@@ -581,8 +683,10 @@ class AdbDriver(DeviceDriver):
             return {
                 "touch_id": t.touch_id,
                 "action": action,
-                "x_px": t.x_px,
-                "y_px": t.y_px,
+                "x_px": t.screen_x_px,
+                "y_px": t.screen_y_px,
+                "adb_x_px": t.x_px,
+                "adb_y_px": t.y_px,
                 "move_count": t.move_count,
                 "held_ms": round((time.monotonic() - t.started_at) * 1000.0, 1),
             }
@@ -623,8 +727,21 @@ class AdbDriver(DeviceDriver):
             ]
         )
         bg_cmd = f"{shlex.join(cmd_args)} </dev/null >/dev/null 2>&1 & echo $!"
-        out = self._adb("shell", bg_cmd).decode(errors="replace").strip()
-        pid = int(out.splitlines()[-1].strip())
+        try:
+            out = self._adb("shell", bg_cmd).decode(errors="replace").strip()
+            lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+            if not lines or not lines[-1].isdigit():
+                raise DeviceError(f"Failed to parse screenrecord PID from output: {out[:200]!r}")
+            pid = int(lines[-1])
+        except Exception as exc:
+            if prev_show is not None:
+                try:
+                    self._shell("settings", "put", "system", "show_touches", prev_show)
+                except DeviceError:
+                    pass
+            if isinstance(exc, DeviceError):
+                raise
+            raise DeviceError(f"Failed to start screen recording: {exc}") from exc
         time.sleep(0.6)
         self._active_recording = {
             "pid": pid,
@@ -676,15 +793,69 @@ class AdbDriver(DeviceDriver):
             except DeviceError:
                 pass
 
+    @staticmethod
+    def _is_bridge_unreachable_error(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        # Only auto-start bridge on connection/refused/timeout errors, never on auth/token/HTTP 4xx errors
+        if any(tok in msg for tok in ("http 401", "http 403", "token", "unauthorized", "ack mismatch")):
+            return False
+        return any(
+            tok in msg
+            for tok in (
+                "connection refused",
+                "errno 61",
+                "timed out",
+                "urlopen error",
+                "connection reset",
+                "failed to connect",
+                "remote end closed",
+            )
+        )
+
+    def ensure_bridge_ready(self, *, return_to_previous: bool = True, wait_timeout_s: float = 4.0) -> dict[str, Any]:
+        """Ensure the LAN ClipboardBridge service is up BEFORE opening IME/focusing inputs."""
+        if self._bridge is None:
+            return {"ok": False, "restarted": False, "error": "bridge_not_configured"}
+        cur = self.bridge_health()
+        if cur.get("ok"):
+            return {"ok": True, "restarted": False, "health": cur}
+        res = self.start_bridge(return_to_previous=return_to_previous, wait_timeout_s=wait_timeout_s)
+        return {
+            "ok": bool(res.get("started") or res.get("already_running")),
+            "restarted": bool(res.get("started")),
+            "health": res.get("health"),
+        }
+
     def set_clipboard(self, text: str) -> dict[str, Any]:
         if self._bridge is None:
             raise DeviceError("ClipboardBridgeClient is not configured on AdbDriver")
-        return self._bridge.set_clipboard(text)
+        try:
+            return self._bridge.set_clipboard(text)
+        except DeviceError as exc:
+            # Auto-heal once ONLY if the LAN ClipboardBridge foreground service is unreachable
+            if self._is_bridge_unreachable_error(exc):
+                try:
+                    started = self.start_bridge(return_to_previous=True, wait_timeout_s=4.0)
+                    if started.get("started") or started.get("already_running"):
+                        return self._bridge.set_clipboard(text)
+                except Exception:
+                    pass
+            raise
 
     def clear_clipboard(self) -> dict[str, Any]:
         if self._bridge is None:
             raise DeviceError("ClipboardBridgeClient is not configured on AdbDriver")
-        return self._bridge.clear_clipboard()
+        try:
+            return self._bridge.clear_clipboard()
+        except DeviceError as exc:
+            if self._is_bridge_unreachable_error(exc):
+                try:
+                    started = self.start_bridge(return_to_previous=True, wait_timeout_s=4.0)
+                    if started.get("started") or started.get("already_running"):
+                        return self._bridge.clear_clipboard()
+                except Exception:
+                    pass
+            raise
 
     def is_ime_visible(self) -> bool | None:
         self.connect()
@@ -739,8 +910,11 @@ class AdbDriver(DeviceDriver):
                 break
         if return_to_previous and last_health.get("ok"):
             try:
-                self.press_key("back")
-                time.sleep(0.25)
+                # Only send BACK if BridgeActivity actually stayed in foreground; never blindly close target app dialogs
+                fg = self.foreground_app()
+                if str(fg.get("package") or "") == "dev.autophone.clipboardbridge":
+                    self.press_key("back")
+                    time.sleep(0.25)
             except Exception:
                 pass
         return {
@@ -786,7 +960,12 @@ class AdbDriver(DeviceDriver):
         return dest
 
     def check_health(self) -> dict[str, Any]:
-        report: dict[str, Any] = {"driver": "adb", "adb_ok": False, "bridge": None}
+        report: dict[str, Any] = {
+            "driver": "adb",
+            "screenshot_source": "uvc" if self._uvc_device_index is not None else "adb_screencap",
+            "adb_ok": False,
+            "bridge": None,
+        }
         try:
             devices = list_adb_devices()
             report["adb_devices"] = [
@@ -797,6 +976,10 @@ class AdbDriver(DeviceDriver):
             fg = self.foreground_app()
             report["adb_ok"] = True
             report["identity"] = ident.model_dump()
+            if self._uvc_device_index is not None:
+                report["uvc_device_index"] = self._uvc_device_index
+                report["physical_screen_size"] = [self._phys_w, self._phys_h]
+                report["capture_screen_size"] = [ident.screen_width, ident.screen_height]
             report["foreground"] = fg
             report["wlan_ip"] = self.wlan_ip()
             report["ime_visible"] = self.is_ime_visible()
@@ -806,5 +989,11 @@ class AdbDriver(DeviceDriver):
         if self._bridge is not None:
             bh = self._bridge.health()
             bh["has_token"] = self._bridge.has_token
+            wlan = report.get("wlan_ip")
+            ep = str(bh.get("endpoint") or "")
+            if wlan and ep and str(wlan) not in ep:
+                bh["wlan_ip_mismatch_warning"] = (
+                    f"Device wlan0 IP is {wlan}, which differs from configured bridge endpoint {ep}"
+                )
             report["bridge"] = bh
         return report

@@ -1,4 +1,4 @@
-"""Read-only observation, zoom, dry-run localization, folder-tree forensic inspection, and roadbooks."""
+"""Read-only observation, zoom, Python scratchpad, video recording, and RunRecord inspection."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -19,15 +19,15 @@ from toco.core.types import (
 from toco.devices.base import DeviceDriver, DeviceGate
 from toco.models.gateway import DecisionClient
 from toco.storage.db import RunStore
-from toco.storage.media import FrameCache, MediaStore, build_keyframe_collage
-from toco.tools.judge import ask_decision, verify_marked_target
+from toco.storage.media import FrameCache, MediaStore
+from toco.tools.judge import verify_marked_target
 from toco.tools.locate import LocatorRegistry
 from toco.tools.python_sandbox import DEFAULT_TIMEOUT_S, execute_python_sandbox
 from toco.tools.recorder import RunRecorder
 
 
 class ReadonlyTools:
-    """Zero-side-effect perception, forensic drill-down, collage, roadbook, and scratchpad tools."""
+    """Zero-side-effect perception, forensic drill-down, video clip, and Python scratchpad tools."""
 
     def __init__(
         self,
@@ -42,7 +42,7 @@ class ReadonlyTools:
         get_last_snapshot: Callable[[], ObservationSnapshot | None],
         on_snapshot: Callable[[ObservationSnapshot], None],
         decision_client: DecisionClient | None = None,
-        decision_model: str = "gemini-decision-1",
+        decision_model: str = "gemini-decision-2",
         frame_cache: FrameCache | None = None,
     ):
         self.driver = driver
@@ -610,103 +610,37 @@ class ReadonlyTools:
                 sp.output = env.data
                 return env
 
-    def decide(
-        self,
-        question: str,
-        *,
-        choices: dict[str, str] | None = None,
-        watch_box_norm: list[float] | None = None,
-        media_id: str | None = None,
-        threshold: float = 0.65,
-    ) -> ResultEnvelope:
-        """Ask Decision-1 a structured visual yes/no (`choices=None`) or multi-way `choice` question."""
-        t0 = time.perf_counter()
-        with self.recorder.span(
-            kind="tool",
-            name="decide",
-            input_data={
-                "question": question,
-                "choices": list(choices.keys()) if choices else None,
-                "watch_box_norm": watch_box_norm,
-                "media_id": media_id,
-            },
-        ) as sp:
-            try:
-                if self.decision_client is None:
-                    raise TocoValidationError("decide requires a configured DecisionClient")
-                source_id = media_id
-                if source_id is None:
-                    with self.gate.acquire(reason="decide_capture"):
-                        img = self.driver.screenshot()
-                    source_id, path, _ = self.media.save_image(img, tag="decide_src")
-                else:
-                    img = self.media.load_image(source_id)
-                    path = self.media.get_path(source_id)
-
-                out = ask_decision(
-                    self.decision_client,
-                    img,
-                    question=question,
-                    choices=choices,
-                    watch_box_norm=watch_box_norm,
-                    threshold=threshold,
-                    model=self.decision_model,
-                    recorder=self.recorder,
-                )
-                ok = bool(out["api_ok"])
-                if choices:
-                    summary = f"视觉裁决 -> {out.get('choice')} (conf={out.get('confidence')})"
-                else:
-                    summary = f"视觉判断 -> {'是' if out.get('yes') else '否'} (score={out.get('score')}, thr={threshold})"
-                env = ResultEnvelope(
-                    ok=ok,
-                    status="ok" if ok else "error",
-                    run_id=sp.run_id,
-                    tool="decide",
-                    error_code=None if ok else "decision_api_error",
-                    summary=summary,
-                    data={**out, "source_media_id": source_id},
-                    screenshot_id=source_id,
-                    screenshot_path=str(path),
-                    duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-                )
-                sp.status = env.status
-                sp.summary = summary
-                sp.output = env.data
-                sp.artifacts = {"screenshot_id": source_id}
-                return env
-            except TocoError as exc:
-                env = ResultEnvelope(
-                    ok=False,
-                    status="error",
-                    run_id=sp.run_id,
-                    tool="decide",
-                    error_code=exc.error_code,
-                    summary=str(exc),
-                    data={"error": str(exc)},
-                    duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-                )
-                sp.status = "error"
-                sp.summary = env.summary
-                sp.output = env.data
-                return env
-
     def inspect_run(
         self,
         run_id: str = "latest",
         *,
         mode: Literal["children", "detail"] = "children",
         only_abnormal: bool = False,
+        limit: int = 20,
     ) -> ResultEnvelope:
         """Progressive folder-style inspection over RunRecord trees."""
         t0 = time.perf_counter()
         try:
-            payload = self.store.inspect_run(run_id, mode=mode, only_abnormal=only_abnormal)
+            eff_run_id = (
+                self.recorder.root_run_id
+                if (run_id == "latest" and self.recorder and self.recorder.root_run_id)
+                else run_id
+            )
+            eff_limit = None if (mode != "children" or only_abnormal or limit <= 0) else int(limit)
+            payload = self.store.inspect_run(
+                eff_run_id,
+                mode=mode,
+                only_abnormal=only_abnormal,
+                limit=eff_limit,
+            )
             node = payload["node"]
             if mode == "children":
+                tot = int(payload.get("total_children", len(payload["children"])))
+                trunc = int(payload.get("truncated_earlier", 0))
+                trunc_note = f"（已展示最近 {len(payload['children'])} 条，省略更早 {trunc} 条）" if trunc > 0 else ""
                 summary = (
                     f"[{node['kind']}] {node['name']} ({node['status']}) "
-                    f"共 {len(payload['children'])} 条直接子节点"
+                    f"共 {tot} 条直接子节点{trunc_note}"
                 )
             else:
                 summary = f"详情 [{node['kind']}] {node['name']} ({node['status']})"
@@ -759,277 +693,3 @@ class ReadonlyTools:
                 data={"error": str(exc)},
                 duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             )
-
-    def build_collage(
-        self,
-        media_ids: list[str],
-        *,
-        labels: list[str] | None = None,
-        cols: int = 3,
-    ) -> ResultEnvelope:
-        """Stitch multiple keyframe media IDs into one compact collage image for L2 -> L3 handoff."""
-        t0 = time.perf_counter()
-        with self.recorder.span(
-            kind="tool",
-            name="build_collage",
-            input_data={"media_ids": media_ids, "cols": cols},
-        ) as sp:
-            try:
-                if not media_ids:
-                    raise TocoValidationError("media_ids must be a non-empty list")
-                frames: list[tuple[Image.Image, str]] = []
-                for idx, mid in enumerate(media_ids):
-                    lbl = labels[idx] if (labels and idx < len(labels)) else f"#{idx + 1} {mid[:14]}"
-                    frames.append((self.media.load_image(mid), lbl))
-                collage = build_keyframe_collage(frames, cols=cols)
-                cid, cpath, _ = self.media.save_image(collage, tag="collage")
-                data = {"media_ids": media_ids, "collage_id": cid, "size": list(collage.size)}
-                summary = f"已拼接 {len(frames)} 帧关键画面 -> {cid}"
-                env = ResultEnvelope(
-                    ok=True,
-                    status="ok",
-                    run_id=sp.run_id,
-                    tool="build_collage",
-                    summary=summary,
-                    data=data,
-                    screenshot_id=cid,
-                    screenshot_path=str(cpath),
-                    duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-                )
-                sp.status = "ok"
-                sp.summary = summary
-                sp.output = data
-                sp.artifacts = {"screenshot_id": cid}
-                return env
-            except TocoError as exc:
-                env = ResultEnvelope(
-                    ok=False,
-                    status="error",
-                    run_id=sp.run_id,
-                    tool="build_collage",
-                    error_code=exc.error_code,
-                    summary=str(exc),
-                    data={"error": str(exc)},
-                    duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-                )
-                sp.status = "error"
-                sp.summary = env.summary
-                sp.output = env.data
-                return env
-
-    def read_roadbook(
-        self,
-        name: str | None = None,
-        *,
-        tier: Literal["auto", "shipped", "local", "pending"] = "auto",
-    ) -> ResultEnvelope:
-        """List or read App/OS roadbooks on demand (loaded at conversation tail to preserve prefix cache)."""
-        t0 = time.perf_counter()
-        tier_dirs = {
-            "local": self.knowledge_base_dir / "local",
-            "shipped": self.knowledge_base_dir / "shipped",
-            "pending": self.knowledge_base_dir / "local" / "pending",
-        }
-        if not name:
-            listing: dict[str, list[str]] = {}
-            for tname, d in tier_dirs.items():
-                if d.is_dir():
-                    listing[tname] = sorted(p.stem for p in d.glob("*.md"))
-                else:
-                    listing[tname] = []
-            return ResultEnvelope(
-                ok=True,
-                status="ok",
-                run_id=self.recorder.current_parent_id,
-                tool="read_roadbook",
-                summary=f"可用路书：{listing}",
-                data={"roadbooks": listing},
-                duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-            )
-
-        safe = name.strip().removesuffix(".md")
-        if "/" in safe or "\\" in safe or ".." in safe or not safe:
-            return ResultEnvelope(
-                ok=False,
-                status="error",
-                run_id=self.recorder.current_parent_id,
-                tool="read_roadbook",
-                error_code="validation_error",
-                summary=f"非法路书名称：{name!r}",
-                duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-            )
-
-        search_order = ["local", "shipped", "pending"] if tier == "auto" else [tier]
-        for tname in search_order:
-            cand = tier_dirs[tname] / f"{safe}.md"
-            if cand.is_file():
-                content = cand.read_text(encoding="utf-8")
-                return ResultEnvelope(
-                    ok=True,
-                    status="ok",
-                    run_id=self.recorder.current_parent_id,
-                    tool="read_roadbook",
-                    summary=f"已读取路书 [{tname}] {safe}.md ({len(content)} 字符)",
-                    data={"tier": tname, "name": safe, "path": str(cand), "content": content},
-                    duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-                )
-
-        return ResultEnvelope(
-            ok=False,
-            status="not_found",
-            run_id=self.recorder.current_parent_id,
-            tool="read_roadbook",
-            error_code="roadbook_not_found",
-            summary=f"未找到路书 {safe!r} (tier={tier})",
-            data={"name": safe, "tier": tier},
-            duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-        )
-
-    def write_roadbook(
-        self,
-        name: str,
-        content: str,
-        *,
-        tier: Literal["local", "pending"] = "local",
-    ) -> ResultEnvelope:
-        """Create or update a local/pending App roadbook Markdown file (`shipped` tier is strictly read-only)."""
-        t0 = time.perf_counter()
-        if tier not in ("local", "pending"):
-            return ResultEnvelope(
-                ok=False,
-                status="error",
-                run_id=self.recorder.current_parent_id,
-                tool="write_roadbook",
-                error_code="validation_error",
-                summary=f"不支持写入路书层级 {tier!r}（仅允许 'local' 或 'pending'，'shipped' 为内置只读）",
-                duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-            )
-
-        safe = (name or "").strip().removesuffix(".md").strip()
-        if (
-            not safe
-            or "/" in safe
-            or "\\" in safe
-            or ".." in safe
-            or safe.startswith(".")
-            or any(ch in safe for ch in ("\x00", "\n", "\r", ":", "*", "?", '"', "<", ">", "|"))
-        ):
-            return ResultEnvelope(
-                ok=False,
-                status="error",
-                run_id=self.recorder.current_parent_id,
-                tool="write_roadbook",
-                error_code="validation_error",
-                summary=f"非法路书名称：{name!r}",
-                duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-            )
-
-        body = (content or "").strip()
-        if not body:
-            return ResultEnvelope(
-                ok=False,
-                status="error",
-                run_id=self.recorder.current_parent_id,
-                tool="write_roadbook",
-                error_code="validation_error",
-                summary="路书内容不能为空",
-                duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-            )
-        if len(body) > 32_000:
-            return ResultEnvelope(
-                ok=False,
-                status="error",
-                run_id=self.recorder.current_parent_id,
-                tool="write_roadbook",
-                error_code="validation_error",
-                summary=f"路书内容过长（{len(body)} > 32000 字符），请保持精炼",
-                duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-            )
-
-        target_dir = (
-            self.knowledge_base_dir / "local"
-            if tier == "local"
-            else self.knowledge_base_dir / "local" / "pending"
-        )
-        target_dir.mkdir(parents=True, exist_ok=True)
-        target = (target_dir / f"{safe}.md").resolve()
-        if target.parent != target_dir.resolve():
-            return ResultEnvelope(
-                ok=False,
-                status="error",
-                run_id=self.recorder.current_parent_id,
-                tool="write_roadbook",
-                error_code="validation_error",
-                summary=f"非法路书路径：{name!r}",
-                duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-            )
-
-        existed = target.is_file()
-        normalized = body + "\n"
-        tmp = target_dir / f".{safe}.tmp"
-        tmp.write_text(normalized, encoding="utf-8")
-        tmp.replace(target)
-
-        line_count = normalized.count("\n")
-        action_label = "已更新" if existed else "已创建"
-        return ResultEnvelope(
-            ok=True,
-            status="ok",
-            run_id=self.recorder.current_parent_id,
-            tool="write_roadbook",
-            summary=f"{action_label}路书 [{tier}] {safe}.md（{line_count} 行，{len(normalized)} 字符）",
-            data={
-                "tier": tier,
-                "name": safe,
-                "path": str(target),
-                "chars": len(normalized),
-                "lines": line_count,
-                "created": not existed,
-            },
-            duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-        )
-
-    def note(
-        self,
-        action: Literal["read", "append", "set_goal", "set_plan", "clear"] = "read",
-        *,
-        content: str | None = None,
-        items: list[str] | None = None,
-    ) -> ResultEnvelope:
-        """Lightweight optional TaskState scratchpad (no mandatory per-step ticking)."""
-        t0 = time.perf_counter()
-        state = self.store.get_task_state(self.recorder.session_id)
-        if action == "append":
-            if content and content.strip():
-                state.notes.append(content.strip())
-                self.store.save_task_state(state)
-        elif action == "set_goal":
-            state.goal = (content or "").strip()
-            self.store.save_task_state(state)
-        elif action == "set_plan":
-            state.plan = [str(x).strip() for x in (items or []) if str(x).strip()]
-            self.store.save_task_state(state)
-        elif action == "clear":
-            state.notes = []
-            state.plan = []
-            self.store.save_task_state(state)
-        elif action != "read":
-            return ResultEnvelope(
-                ok=False,
-                status="error",
-                run_id=self.recorder.current_parent_id,
-                tool="note",
-                error_code="validation_error",
-                summary=f"未知 note 操作：{action!r}",
-                duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-            )
-
-        return ResultEnvelope(
-            ok=True,
-            status="ok",
-            run_id=self.recorder.current_parent_id,
-            tool="note",
-            summary=f"TaskState ({state.status}): {len(state.notes)} 条便签, {len(state.plan)} 项计划",
-            data=state.model_dump(),
-            duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-        )

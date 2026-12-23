@@ -63,6 +63,46 @@ class DeviceDriver(ABC):
     def swipe(self, x1_px: int, y1_px: int, x2_px: int, y2_px: int, duration_ms: int = 350) -> None:
         """Send a swipe gesture between two physical pixel coordinates."""
 
+    def drag(
+        self,
+        x1_px: int,
+        y1_px: int,
+        x2_px: int,
+        y2_px: int,
+        *,
+        hold_ms: int = 0,
+        duration_ms: int = 450,
+    ) -> None:
+        """One-shot discrete drag from (x1, y1) to (x2, y2) with optional initial hold."""
+        if hold_ms <= 0:
+            self.swipe(x1_px, y1_px, x2_px, y2_px, duration_ms=duration_ms)
+            return
+        try:
+            tid = self.touch_down(x1_px, y1_px)
+            try:
+                time.sleep(max(0.05, float(hold_ms) / 1000.0))
+                steps = max(4, min(20, int(round(duration_ms / 35.0))))
+                step_delay = max(12, int(round(duration_ms / float(steps))))
+                self.touch_move(tid, x2_px, y2_px, steps=steps, step_delay_ms=step_delay)
+            finally:
+                self.touch_up(tid)
+        except NotImplementedStrategyError:
+            self.swipe(x1_px, y1_px, x2_px, y2_px, duration_ms=max(duration_ms, hold_ms + duration_ms))
+
+    def pinch(
+        self,
+        x_px: int,
+        y_px: int,
+        *,
+        action: str = "zoom_in",
+        scale: float = 1.0,
+        duration_ms: int | None = None,
+    ) -> None:
+        """Two-finger pinch zoom (`zoom_in` spreads fingers apart; `zoom_out` pinches inward)."""
+        raise NotImplementedStrategyError(
+            "Two-finger `pinch` requires a multi-touch hardware HID driver (not supported under pure ADB)."
+        )
+
     @abstractmethod
     def press_key(self, key: str) -> None:
         """Send a logical key event (e.g. 'back', 'home', 'enter', 'recent', 'delete')."""
@@ -90,7 +130,22 @@ class DeviceDriver(ABC):
     def bridge_health(self) -> dict[str, Any]:
         return {"ok": False, "error": "bridge_not_configured"}
 
-    def start_bridge(self) -> dict[str, Any]:
+    def ensure_bridge_ready(
+        self,
+        *,
+        return_to_previous: bool = True,
+        wait_timeout_s: float = 4.0,
+    ) -> dict[str, Any]:
+        """Optional hook to wake/start the LAN clipboard bridge before focusing an input field."""
+        bh = self.bridge_health()
+        return {"ok": bool(bh.get("ok")), "restarted": False, "health": bh}
+
+    def start_bridge(
+        self,
+        *,
+        return_to_previous: bool = True,
+        wait_timeout_s: float = 5.0,
+    ) -> dict[str, Any]:
         raise NotImplementedStrategyError("Driver does not support automated bridge startup.")
 
     def stop_bridge(self) -> None:

@@ -45,18 +45,25 @@ def render_header(cfg: dict) -> str:
 #include <stdint.h>
 
 #define TOCO_FW_VER_MAJOR 0
-#define TOCO_FW_VER_MINOR 1
+#define TOCO_FW_VER_MINOR 3
 #define TOCO_FW_VER_PATCH 0
 
 #define TOCO_PERSONA_ID              {_c_str(persona_id)}
 
-/* USB OTG Touch Screen Persona */
+/* USB OTG Dual-Profile Personas (Android PID 0x4001 vs iOS PID 0x4002) */
 #define TOCO_USB_VID                 0x{vid_u:04X}U
 #define TOCO_USB_PID                 0x{pid_u:04X}U
+#define TOCO_USB_ANDROID_PID         0x4001U
 #define TOCO_USB_BCD_DEVICE          0x{bcd_u:04X}U
 #define TOCO_USB_MANUFACTURER        {_c_str(str(usb["manufacturer"]))}
 #define TOCO_USB_PRODUCT             {_c_str(str(usb["product"]))}
-#define TOCO_USB_SERIAL              {_c_str(str(usb.get("serial", "0001")))}
+#define TOCO_USB_SERIAL              {_c_str(str(usb.get("serial", "TOCO-A001")))}
+#define TOCO_USB_IOS_VID             0x{vid_u:04X}U
+#define TOCO_USB_IOS_PID             0x4002U
+#define TOCO_USB_IOS_BCD_DEVICE      0x{bcd_u:04X}U
+#define TOCO_USB_IOS_MANUFACTURER    "HID Peripheral"
+#define TOCO_USB_IOS_PRODUCT         "USB HID Combo Input"
+#define TOCO_USB_IOS_SERIAL          "TOCO-I001"
 #define TOCO_TOUCH_LOGICAL_MAX_X     {log_x}U
 #define TOCO_TOUCH_LOGICAL_MAX_Y     {log_y}U
 #define TOCO_TOUCH_PHYSICAL_W_001CM  {phy_w}U

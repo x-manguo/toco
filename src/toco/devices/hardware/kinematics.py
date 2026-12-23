@@ -49,6 +49,16 @@ CONSUMER_CODES: dict[str, int] = {
     "power": 0x0030,
 }
 
+# System Control 8-bit Usages (Generic Desktop Page 0x01, Usage 0x80, Report ID 3)
+SYSCTRL_CODES: dict[str, int] = {
+    "system_power_down": 0x81,  # KEY_POWER
+    "system_sleep": 0x82,       # KEY_SLEEP (idempotent screen-off)
+    "sleep": 0x82,
+    "system_wake_up": 0x83,     # KEY_WAKEUP (143) -> KEYCODE_WAKEUP (idempotent screen-on!)
+    "wakeup": 0x83,
+    "wake": 0x83,
+}
+
 
 def _min_jerk(u: float) -> float:
     """Minimum-Jerk S-curve: s(u) = 10u^3 - 15u^4 + 6u^5."""
@@ -544,6 +554,12 @@ class KinematicsEngine:
     def build_single_key(self, key_name: str) -> list[KeyEvent]:
         k = key_name.strip().lower()
         dwell = int(self._rng.uniform(62, 118))
+        if k in SYSCTRL_CODES:
+            code = SYSCTRL_CODES[k]
+            return [
+                KeyEvent(dt_ms=0, kind=KeyKind.SYSCTRL, report=bytes([code])),
+                KeyEvent(dt_ms=dwell, kind=KeyKind.SYSCTRL, report=b"\x00"),
+            ]
         if k in CONSUMER_CODES:
             code = CONSUMER_CODES[k]
             rep_down = bytes([code & 0xFF, (code >> 8) & 0xFF])

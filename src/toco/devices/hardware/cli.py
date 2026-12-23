@@ -11,7 +11,7 @@ import time
 from .calibration import CalibrationProfile, CoordinateMapper
 from .esp32_link import Esp32Link, discover_esp32_port
 from .kinematics import KinematicsEngine
-from .protocol import BleOp, TouchEndMode
+from .protocol import BleOp, OsProfile, TouchEndMode, UsbAction
 from .uvc_capture import UvcFrameGrabber
 
 
@@ -56,8 +56,38 @@ def main(argv: list[str] | None = None) -> int:
     p_ble = sub.add_parser("ble", help="Control BLE HID keyboard")
     p_ble.add_argument("action", choices=["status", "connect", "disconnect", "pairing", "clear"])
 
-    p_key = sub.add_parser("key", help="Send BLE keyboard key or shortcut (home/back/enter/paste/select_all_delete)")
+    p_key = sub.add_parser("key", help="Send BLE keyboard/consumer/sysctrl key (home/back/enter/wakeup/sleep/paste)")
     p_key.add_argument("name")
+
+    p_wake = sub.add_parser("wake", help="Idempotent screen wake via USB HID (Android 0x83 / iOS Left Ctrl)")
+    p_wake.add_argument("--ble", action="store_true", help="Use BLE HID 0x83 instead of USB HID")
+    p_wake.add_argument("--keep-ble", action="store_true", help="Keep BLE connected after sending System Wake Up")
+
+    sub.add_parser("sleep", help="Unidirectional screen sleep/lock via USB HID (Android 0x02 / iOS 0x019E)")
+
+    p_prof = sub.add_parser("profile", help="Get or switch persistent USB OS profile (ANDROID=0x4001 / IOS=0x4002)")
+    p_prof.add_argument("target", nargs="?", choices=["get", "android", "ios"], default="get")
+    p_prof.add_argument("--no-wait", action="store_true", help="Return immediately without waiting for ESP32 reboot")
+
+    p_act = sub.add_parser("action", help="Execute unified USB HID action (wake/sleep/home/back/vol_up/vol_down/menu)")
+    p_act.add_argument("name", choices=["wake", "sleep", "home", "back", "vol_up", "vol_down", "power_menu", "menu"])
+
+    p_mouse = sub.add_parser("mouse", help="iOS profile Boot Mouse primitives (reset/move/click/scroll/drag)")
+    p_mouse.add_argument("op", choices=["reset", "move", "click", "scroll", "drag"])
+    p_mouse.add_argument("--dx", type=int, default=0)
+    p_mouse.add_argument("--dy", type=int, default=0)
+    p_mouse.add_argument("--max-step", type=int, default=5)
+    p_mouse.add_argument("--step-ms", type=int, default=8)
+    p_mouse.add_argument("--buttons", type=int, default=1)
+    p_mouse.add_argument("--hold-ms", type=int, default=0)
+    p_mouse.add_argument("--count", type=int, default=1)
+    p_mouse.add_argument("--vertical", type=int, default=0)
+    p_mouse.add_argument("--horizontal", type=int, default=0)
+
+    p_combo = sub.add_parser("key-combo", help="iOS profile Boot Keyboard combo (e.g. --mod 0x08 --key 0x0B for Cmd+H)")
+    p_combo.add_argument("--mod", type=lambda s: int(s, 0), default=0)
+    p_combo.add_argument("--key", type=lambda s: int(s, 0), action="append", default=[])
+    p_combo.add_argument("--hold-ms", type=int, default=0)
 
     p_cap = sub.add_parser("capture", help="Capture a frame from MS2130 UVC card")
     p_cap.add_argument("--out", required=True)
@@ -86,8 +116,14 @@ def main(argv: list[str] | None = None) -> int:
             with _open_link(port) as link:
                 hello = link.hello()
                 st = link.status()
+                prof_info = None
+                try:
+                    prof_info = link.get_profile()
+                except Exception:
+                    pass
                 report["esp32_hello"] = {
                     "fw_version": hello.fw_version,
+                    "os_profile": hello.os_profile.name,
                     "persona_id": hello.persona_id,
                     "max_contacts": hello.max_contacts,
                     "ring_cap": hello.ring_cap,
@@ -95,13 +131,22 @@ def main(argv: list[str] | None = None) -> int:
                     "ble_state": hello.ble_state.name,
                 }
                 report["esp32_status"] = {
+                    "os_profile": st.os_profile.name,
                     "usb_mounted": st.usb_mounted,
+                    "usb_suspended": st.usb_suspended,
+                    "remote_wakeup_en": st.remote_wakeup_en,
                     "ble_state": st.ble_state.name,
                     "player_state": st.player_state.name,
                     "active_contacts": st.active_contacts,
                     "free_frames": st.free_frames,
                     "uptime_ms": st.uptime_ms,
                 }
+                if prof_info is not None:
+                    report["esp32_profile"] = {
+                        "profile": prof_info.profile.name,
+                        "vid": f"0x{prof_info.vid:04X}",
+                        "pid": f"0x{prof_info.pid:04X}",
+                    }
         else:
             report["esp32_error"] = "no_serial_port_found"
         try:
@@ -202,6 +247,105 @@ def main(argv: list[str] | None = None) -> int:
             done = link.send_key_seq(evs)
             print(json.dumps({"key": name, "events": len(evs), "done": asdict(done)}, indent=2))
             return 0
+
+        if args.cmd == "wake":
+            if not args.ble:
+                res = link.usb_wake()
+                d = asdict(res)
+                d["rc"] = res.rc.name
+                d["transport"] = "usb_hid"
+                d["usage"] = "0x83 (Array 0x03)"
+                print(json.dumps(d, indent=2))
+                return 0 if res.ok else 1
+            st0 = link.status()
+            was_conn = st0.ble_state.name in ("CONNECTED", "ENCRYPTED")
+            if not was_conn:
+                link.ble_ctrl(BleOp.CONNECT)
+                deadline = time.monotonic() + 4.0
+                while time.monotonic() < deadline:
+                    if link.status().ble_state.name in ("CONNECTED", "ENCRYPTED"):
+                        break
+                    time.sleep(0.15)
+            evs = kin.build_single_key("system_wake_up")
+            done = link.send_key_seq(evs)
+            if not args.keep_ble and not was_conn:
+                time.sleep(0.15)
+                link.ble_ctrl(BleOp.DISCONNECT)
+            print(json.dumps({"transport": "ble_hid", "usage": "0x83", "was_ble_connected": was_conn, "done": asdict(done)}, indent=2))
+            return 0
+
+        if args.cmd == "sleep":
+            res = link.usb_sleep()
+            d = asdict(res)
+            d["rc"] = res.rc.name
+            d["action"] = "SLEEP"
+            print(json.dumps(d, indent=2))
+            return 0 if res.ok else 1
+
+        if args.cmd == "profile":
+            if args.target == "get":
+                info = link.get_profile()
+            else:
+                tgt = OsProfile.IOS if args.target == "ios" else OsProfile.ANDROID
+                info = link.set_profile(tgt, wait_reboot=not args.no_wait)
+            print(
+                json.dumps(
+                    {
+                        "profile": info.profile.name,
+                        "vid": f"0x{info.vid:04X}",
+                        "pid": f"0x{info.pid:04X}",
+                        "usb_mounted": info.usb_mounted,
+                        "usb_suspended": info.usb_suspended,
+                        "remote_wakeup_en": info.remote_wakeup_en,
+                        "changed": info.changed,
+                        "rebooting": info.rebooting,
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+
+        if args.cmd == "action":
+            act_map = {
+                "wake": UsbAction.WAKE,
+                "sleep": UsbAction.SLEEP,
+                "home": UsbAction.HOME,
+                "back": UsbAction.BACK,
+                "vol_up": UsbAction.VOL_UP,
+                "vol_down": UsbAction.VOL_DOWN,
+                "power_menu": UsbAction.POWER_MENU,
+                "menu": UsbAction.MENU,
+            }
+            res = link.usb_action(act_map[args.name])
+            d = asdict(res)
+            d["rc"] = res.rc.name
+            d["action"] = args.name.upper()
+            print(json.dumps(d, indent=2))
+            return 0 if res.ok else 1
+
+        if args.cmd == "mouse":
+            if args.op == "reset":
+                res = link.usb_mouse_reset(step_ms=args.step_ms)
+            elif args.op == "move":
+                res = link.usb_mouse_move(args.dx, args.dy, max_step=args.max_step, step_ms=args.step_ms, buttons=0)
+            elif args.op == "click":
+                res = link.usb_mouse_click(buttons=args.buttons, hold_ms=args.hold_ms, count=args.count)
+            elif args.op == "scroll":
+                res = link.usb_mouse_scroll(vertical=args.vertical, horizontal=args.horizontal, step_ms=max(8, args.step_ms))
+            else:
+                res = link.usb_mouse_drag(args.dx, args.dy, max_step=args.max_step, step_ms=args.step_ms)
+            d = asdict(res)
+            d["rc"] = res.rc.name
+            d["op"] = args.op.upper()
+            print(json.dumps(d, indent=2))
+            return 0 if res.ok else 1
+
+        if args.cmd == "key-combo":
+            res = link.usb_key_combo(modifier=args.mod, keycodes=args.key, hold_ms=args.hold_ms)
+            d = asdict(res)
+            d["rc"] = res.rc.name
+            print(json.dumps(d, indent=2))
+            return 0 if res.ok else 1
 
         if args.cmd == "abort":
             done = link.abort()

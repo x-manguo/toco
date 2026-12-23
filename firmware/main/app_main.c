@@ -21,15 +21,15 @@ void app_main(void) {
     /* 1. Start UART0 binary protocol transport (Core 0) */
     uart_transport_init();
 
-    /* 2. Start USB OTG single-interface USB HID Touch Screen (TinyUSB) */
+    /* 2. Load OS profile from NVS ("usb_cfg"/"profile") & start USB OTG HID (Android or iOS) */
     usb_touch_hid_init();
 
-    /* 3. Start Core-1 hard-real-time 200Hz touch micro-frame player */
+    /* 3. Start Core-1 hard-real-time 200Hz touch micro-frame player (active in Android profile) */
     touch_player_init();
 
-    /* 4. Start Core-0 NimBLE BLE HID Keyboard */
+    /* 4. Start Core-0 NimBLE optional BLE HID (silent IDLE on boot) */
     ble_kbd_hid_init();
 
-    /* 5. Announce boot completion to Mac host */
-    uart_send_event(TOCO_EVT_BOOT_READY, 1);
+    /* 5. Announce boot completion with active OS profile to Mac host */
+    uart_send_event(TOCO_EVT_BOOT_READY, (uint32_t)usb_hid_get_profile());
 }

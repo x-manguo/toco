@@ -20,11 +20,28 @@ from .protocol import (
     EventCode,
     KeyEvent,
     MsgType,
+    OsProfile,
     PlayerState,
     TouchEndMode,
     TouchFrame,
+    USB_WAKE_FLAG_PRESS_OK,
+    USB_WAKE_FLAG_RELEASE_OK,
+    USB_WAKE_FLAG_REMOTE_WAKEUP_EN,
+    USB_WAKE_FLAG_RESUMED_OK,
+    USB_WAKE_FLAG_RESUME_SENT,
+    USB_WAKE_FLAG_USB_MOUNTED,
+    USB_WAKE_FLAG_WAS_SUSPENDED,
+    UsbAction,
+    UsbWakeRc,
     pack_key_seq_payload,
     pack_touch_stream_chunks,
+    pack_usb_key_combo,
+    pack_usb_mouse_button,
+    pack_usb_mouse_click,
+    pack_usb_mouse_drag,
+    pack_usb_mouse_move,
+    pack_usb_mouse_reset,
+    pack_usb_mouse_scroll,
     pack_wire_frame,
     unpack_wire_frame,
 )
@@ -42,6 +59,7 @@ class HelloInfo:
     usb_mounted: bool
     ble_state: BleState
     persona_id: str
+    os_profile: OsProfile = OsProfile.ANDROID
 
 
 @dataclass(slots=True)
@@ -52,6 +70,44 @@ class StatusInfo:
     active_contacts: int
     free_frames: int
     uptime_ms: int
+    usb_suspended: bool = False
+    remote_wakeup_en: bool = False
+    os_profile: OsProfile = OsProfile.ANDROID
+
+
+@dataclass(slots=True)
+class ProfileInfo:
+    profile: OsProfile
+    usb_mounted: bool
+    usb_suspended: bool
+    remote_wakeup_en: bool
+    vid: int
+    pid: int
+    changed: bool = False
+    rebooting: bool = False
+
+
+@dataclass(slots=True)
+class UsbMouseResult:
+    ok: bool
+    rc: UsbWakeRc
+    elapsed_ms: int
+    frames_sent: int
+
+
+@dataclass(slots=True)
+class UsbWakeResult:
+    ok: bool
+    rc: UsbWakeRc
+    elapsed_ms: int
+    flags: int
+    usb_mounted: bool
+    was_suspended: bool
+    remote_wakeup_en: bool
+    resume_sent: bool
+    resumed_ok: bool
+    press_ok: bool
+    release_ok: bool
 
 
 @dataclass(slots=True)
@@ -228,7 +284,7 @@ class Esp32Link:
                 )
             return
 
-        if mtype in (MsgType.HELLO_ACK, MsgType.STATUS_RSP):
+        if mtype in (MsgType.HELLO_ACK, MsgType.STATUS_RSP, MsgType.PROFILE_RSP):
             with self._state_lock:
                 fut = self._pending_rsp.pop(seq, None)
             if fut and not fut.done():
@@ -279,6 +335,7 @@ class Esp32Link:
             raise DeviceError(f"Unexpected HELLO response ({mtype}, len={len(payload)})")
         maj, minor, patch, max_c, ring_cap, usb_m, ble_s = struct.unpack("<BBBBHBB", payload[:8])
         persona = payload[8:40].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+        os_prof = OsProfile(payload[40]) if len(payload) >= 41 and payload[40] in (0, 1) else OsProfile.ANDROID
         self.last_free_frames = ring_cap
         return HelloInfo(
             fw_version=f"{maj}.{minor}.{patch}",
@@ -287,6 +344,7 @@ class Esp32Link:
             usb_mounted=bool(usb_m),
             ble_state=BleState(ble_s),
             persona_id=persona,
+            os_profile=os_prof,
         )
 
     def status(self, timeout_s: float = 2.0) -> StatusInfo:
@@ -303,6 +361,9 @@ class Esp32Link:
         if mtype != MsgType.STATUS_RSP or len(payload) < 10:
             raise DeviceError(f"Unexpected STATUS response ({mtype}, len={len(payload)})")
         usb_m, ble_s, pst, active_c, free_f, uptime_ms = struct.unpack("<BBBBHI", payload[:10])
+        usb_susp = bool(payload[10]) if len(payload) >= 12 else False
+        rwu_en = bool(payload[11]) if len(payload) >= 12 else False
+        os_prof = OsProfile(payload[12]) if len(payload) >= 13 and payload[12] in (0, 1) else OsProfile.ANDROID
         self.last_free_frames = free_f
         return StatusInfo(
             usb_mounted=bool(usb_m),
@@ -311,7 +372,79 @@ class Esp32Link:
             active_contacts=active_c,
             free_frames=free_f,
             uptime_ms=uptime_ms,
+            usb_suspended=usb_susp,
+            remote_wakeup_en=rwu_en,
+            os_profile=os_prof,
         )
+
+    def _parse_profile_rsp(self, payload: bytes) -> ProfileInfo:
+        if len(payload) < 10:
+            raise DeviceError(f"Unexpected PROFILE_RSP length={len(payload)}")
+        prof_raw, usb_m, usb_s, rwu, vid, pid, changed, rebooting = struct.unpack("<BBBBHHBB", payload[:10])
+        return ProfileInfo(
+            profile=OsProfile(prof_raw),
+            usb_mounted=bool(usb_m),
+            usb_suspended=bool(usb_s),
+            remote_wakeup_en=bool(rwu),
+            vid=int(vid),
+            pid=int(pid),
+            changed=bool(changed),
+            rebooting=bool(rebooting),
+        )
+
+    def get_profile(self, timeout_s: float = 2.0) -> ProfileInfo:
+        seq = self._next_seq()
+        fut: Future[tuple[int, bytes]] = Future()
+        with self._state_lock:
+            self._pending_rsp[seq] = fut
+        self._write_frame(MsgType.GET_PROFILE, seq)
+        try:
+            mtype, payload = fut.result(timeout=timeout_s)
+        except FutureTimeoutError as e:
+            self._pending_rsp.pop(seq, None)
+            raise DeviceError(f"ESP32 GET_PROFILE timed out on {self.port}") from e
+        if mtype != MsgType.PROFILE_RSP:
+            raise DeviceError(f"Unexpected GET_PROFILE response ({mtype})")
+        return self._parse_profile_rsp(payload)
+
+    def set_profile(
+        self,
+        profile: OsProfile,
+        *,
+        wait_reboot: bool = True,
+        reboot_timeout_s: float = 5.0,
+        timeout_s: float = 2.0,
+    ) -> ProfileInfo:
+        seq = self._next_seq()
+        fut: Future[tuple[int, bytes]] = Future()
+        with self._state_lock:
+            self._pending_rsp[seq] = fut
+        self._write_frame(MsgType.SET_PROFILE, seq, struct.pack("<B", int(profile)))
+        try:
+            mtype, payload = fut.result(timeout=timeout_s)
+        except FutureTimeoutError as e:
+            self._pending_rsp.pop(seq, None)
+            raise DeviceError(f"ESP32 SET_PROFILE timed out on {self.port}") from e
+        if mtype != MsgType.PROFILE_RSP:
+            raise DeviceError(f"Unexpected SET_PROFILE response ({mtype})")
+        rsp = self._parse_profile_rsp(payload)
+        if rsp.rebooting and wait_reboot:
+            # Wait briefly for ESP32 soft restart & TinyUSB re-enumeration, then poll get_profile
+            time.sleep(0.35)
+            deadline = time.monotonic() + float(reboot_timeout_s)
+            last_err: Exception | None = None
+            while time.monotonic() < deadline:
+                try:
+                    cur = self.get_profile(timeout_s=0.6)
+                    if cur.profile == profile:
+                        cur.changed = True
+                        cur.rebooting = True
+                        return cur
+                except Exception as exc:
+                    last_err = exc
+                time.sleep(0.15)
+            raise DeviceError(f"ESP32 did not come back after switching to {profile.name}: {last_err}")
+        return rsp
 
     def play_touch_frames(
         self,
@@ -409,6 +542,159 @@ class Esp32Link:
         if self._keepalive_thread is not None:
             self._keepalive_thread.join(timeout=0.5)
             self._keepalive_thread = None
+
+    def _decode_usb_wake_done(self, done: DoneReceipt) -> UsbWakeResult:
+        flags = int(done.frames_played)
+        try:
+            rc = UsbWakeRc(done.final_state)
+        except ValueError:
+            rc = UsbWakeRc.REPORT_FAILED
+        return UsbWakeResult(
+            ok=(rc == UsbWakeRc.OK),
+            rc=rc,
+            elapsed_ms=int(done.elapsed_ms),
+            flags=flags,
+            usb_mounted=bool(flags & USB_WAKE_FLAG_USB_MOUNTED),
+            was_suspended=bool(flags & USB_WAKE_FLAG_WAS_SUSPENDED),
+            remote_wakeup_en=bool(flags & USB_WAKE_FLAG_REMOTE_WAKEUP_EN),
+            resume_sent=bool(flags & USB_WAKE_FLAG_RESUME_SENT),
+            resumed_ok=bool(flags & USB_WAKE_FLAG_RESUMED_OK),
+            press_ok=bool(flags & USB_WAKE_FLAG_PRESS_OK),
+            release_ok=bool(flags & USB_WAKE_FLAG_RELEASE_OK),
+        )
+
+    def _send_ack_done(self, msg_type: MsgType, payload: bytes = b"", *, timeout_s: float = 3.0) -> DoneReceipt:
+        seq = self._next_seq()
+        ack_fut: Future[AckReceipt] = Future()
+        done_fut: Future[DoneReceipt] = Future()
+        with self._state_lock:
+            self._pending_ack[seq] = ack_fut
+            self._pending_done[seq] = done_fut
+        self._write_frame(msg_type, seq, payload)
+        try:
+            ack_fut.result(timeout=1.5)
+            return done_fut.result(timeout=timeout_s)
+        except FutureTimeoutError as e:
+            self._pending_ack.pop(seq, None)
+            self._pending_done.pop(seq, None)
+            raise DeviceError(f"ESP32 {msg_type.name} timeout") from e
+
+    def usb_wake(self, timeout_s: float = 3.0) -> UsbWakeResult:
+        """Trigger USB Remote Wakeup (if suspended) + OS-appropriate idempotent wake (Android 0x83 / iOS Left Ctrl)."""
+        done = self._send_ack_done(MsgType.USB_WAKE, b"", timeout_s=timeout_s)
+        return self._decode_usb_wake_done(done)
+
+    def usb_action(self, action: UsbAction, timeout_s: float = 3.0) -> UsbWakeResult:
+        """Execute a unified dual-OS USB HID system/consumer action (WAKE/SLEEP/HOME/BACK/VOL/MENU)."""
+        done = self._send_ack_done(MsgType.USB_ACTION, struct.pack("<B", int(action)), timeout_s=timeout_s)
+        return self._decode_usb_wake_done(done)
+
+    def usb_sleep(self, timeout_s: float = 3.0) -> UsbWakeResult:
+        return self.usb_action(UsbAction.SLEEP, timeout_s=timeout_s)
+
+    def usb_home(self, timeout_s: float = 3.0) -> UsbWakeResult:
+        return self.usb_action(UsbAction.HOME, timeout_s=timeout_s)
+
+    def usb_back(self, timeout_s: float = 3.0) -> UsbWakeResult:
+        return self.usb_action(UsbAction.BACK, timeout_s=timeout_s)
+
+    def _usb_mouse_cmd(self, payload: bytes, timeout_s: float = 5.0) -> UsbMouseResult:
+        done = self._send_ack_done(MsgType.USB_MOUSE, payload, timeout_s=timeout_s)
+        try:
+            rc = UsbWakeRc(done.final_state)
+        except ValueError:
+            rc = UsbWakeRc.REPORT_FAILED
+        return UsbMouseResult(
+            ok=(rc == UsbWakeRc.OK),
+            rc=rc,
+            elapsed_ms=int(done.elapsed_ms),
+            frames_sent=int(done.frames_played),
+        )
+
+    def usb_mouse_reset(self, frames: int = 18, step_ms: int = 8, timeout_s: float = 3.0) -> UsbMouseResult:
+        return self._usb_mouse_cmd(pack_usb_mouse_reset(frames=frames, step_ms=step_ms), timeout_s=timeout_s)
+
+    def usb_mouse_move(
+        self,
+        dx: int,
+        dy: int,
+        *,
+        max_step: int = 5,
+        step_ms: int = 8,
+        buttons: int = 0,
+        timeout_s: float = 8.0,
+    ) -> UsbMouseResult:
+        return self._usb_mouse_cmd(
+            pack_usb_mouse_move(dx, dy, max_step=max_step, step_ms=step_ms, buttons=buttons),
+            timeout_s=timeout_s,
+        )
+
+    def usb_mouse_click(
+        self,
+        buttons: int = 1,
+        *,
+        hold_ms: int = 0,
+        count: int = 1,
+        timeout_s: float = 5.0,
+    ) -> UsbMouseResult:
+        return self._usb_mouse_cmd(
+            pack_usb_mouse_click(buttons=buttons, hold_ms=hold_ms, count=count),
+            timeout_s=timeout_s,
+        )
+
+    def usb_mouse_scroll(
+        self,
+        vertical: int = 0,
+        horizontal: int = 0,
+        *,
+        step_ms: int = 16,
+        timeout_s: float = 5.0,
+    ) -> UsbMouseResult:
+        return self._usb_mouse_cmd(
+            pack_usb_mouse_scroll(vertical=vertical, horizontal=horizontal, step_ms=step_ms),
+            timeout_s=timeout_s,
+        )
+
+    def usb_mouse_drag(
+        self,
+        dx: int,
+        dy: int,
+        *,
+        max_step: int = 5,
+        step_ms: int = 8,
+        pre_hold_ms: int = 65,
+        post_hold_ms: int = 55,
+        timeout_s: float = 10.0,
+    ) -> UsbMouseResult:
+        return self._usb_mouse_cmd(
+            pack_usb_mouse_drag(
+                dx,
+                dy,
+                max_step=max_step,
+                step_ms=step_ms,
+                pre_hold_ms=pre_hold_ms,
+                post_hold_ms=post_hold_ms,
+            ),
+            timeout_s=timeout_s,
+        )
+
+    def usb_mouse_button(self, buttons: int, timeout_s: float = 2.0) -> UsbMouseResult:
+        return self._usb_mouse_cmd(pack_usb_mouse_button(buttons), timeout_s=timeout_s)
+
+    def usb_key_combo(
+        self,
+        modifier: int = 0,
+        keycodes: tuple[int, ...] | list[int] = (),
+        *,
+        hold_ms: int = 0,
+        timeout_s: float = 5.0,
+    ) -> UsbWakeResult:
+        done = self._send_ack_done(
+            MsgType.USB_KEY_COMBO,
+            pack_usb_key_combo(modifier=modifier, keycodes=keycodes, hold_ms=hold_ms),
+            timeout_s=timeout_s,
+        )
+        return self._decode_usb_wake_done(done)
 
     def send_key_seq(self, events: list[KeyEvent], timeout_s: float = 5.0) -> DoneReceipt:
         payload = pack_key_seq_payload(events)

@@ -418,3 +418,403 @@ def test_hardware_driver_stream_touch_contract(tmp_path: Path) -> None:
     assert cancel_env.data["action"] == "CANCEL"
     assert cancel_env.data["touch_id"] == td_env.data["touch_id"]
     assert "已取消手指" in cancel_env.summary
+
+
+def test_esp32_link_status_10b_legacy_and_12b_usb_suspend() -> None:
+    from toco.devices.hardware.esp32_link import Esp32Link
+    from toco.devices.hardware.protocol import BleState, EventCode, PlayerState
+
+    seen_events: list[tuple[EventCode, int]] = []
+    link = Esp32Link(port="/dev/fake-esp32", on_event=lambda ev, d: seen_events.append((ev, d)))
+
+    # Legacy 10-byte STATUS_RSP (pre-0.2.0 firmware)
+    def fake_write_10b(mtype: MsgType, seq: int, payload: bytes = b"") -> None:
+        assert mtype == MsgType.STATUS
+        rsp = struct.pack("<BBBBHI", 1, int(BleState.IDLE), int(PlayerState.IDLE), 0, 500, 12345)
+        link._handle_rx_frame(MsgType.STATUS_RSP, seq, rsp)
+
+    link._write_frame = fake_write_10b  # type: ignore[method-assign]
+    st10 = link.status()
+    assert st10.usb_mounted is True
+    assert st10.usb_suspended is False
+    assert st10.remote_wakeup_en is False
+    assert st10.uptime_ms == 12345
+
+    # v0.2.0 12-byte STATUS_RSP with usb_suspended=1, remote_wakeup_en=1
+    def fake_write_12b(mtype: MsgType, seq: int, payload: bytes = b"") -> None:
+        assert mtype == MsgType.STATUS
+        rsp = struct.pack("<BBBBHIBB", 1, int(BleState.IDLE), int(PlayerState.IDLE), 0, 512, 67890, 1, 1)
+        link._handle_rx_frame(MsgType.STATUS_RSP, seq, rsp)
+
+    link._write_frame = fake_write_12b  # type: ignore[method-assign]
+    st12 = link.status()
+    assert st12.usb_mounted is True
+    assert st12.usb_suspended is True
+    assert st12.remote_wakeup_en is True
+    assert st12.uptime_ms == 67890
+
+    # Passive USB_SUSPENDED / USB_RESUMED UART events
+    link._handle_rx_frame(MsgType.EVENT, 0, struct.pack("<BI", int(EventCode.USB_SUSPENDED), 1))
+    link._handle_rx_frame(MsgType.EVENT, 0, struct.pack("<BI", int(EventCode.USB_RESUMED), 0))
+    assert seen_events == [(EventCode.USB_SUSPENDED, 1), (EventCode.USB_RESUMED, 0)]
+
+
+def test_esp32_link_usb_wake_decode_ok_and_timeout() -> None:
+    from toco.devices.hardware.esp32_link import Esp32Link
+    from toco.devices.hardware.protocol import (
+        USB_WAKE_FLAG_PRESS_OK,
+        USB_WAKE_FLAG_RELEASE_OK,
+        USB_WAKE_FLAG_REMOTE_WAKEUP_EN,
+        USB_WAKE_FLAG_RESUMED_OK,
+        USB_WAKE_FLAG_RESUME_SENT,
+        USB_WAKE_FLAG_USB_MOUNTED,
+        USB_WAKE_FLAG_WAS_SUSPENDED,
+        UsbWakeRc,
+    )
+
+    link = Esp32Link(port="/dev/fake-esp32")
+
+    # 1. Full suspended -> remote wakeup -> 0x83 press/release success
+    ok_flags = (
+        USB_WAKE_FLAG_USB_MOUNTED
+        | USB_WAKE_FLAG_WAS_SUSPENDED
+        | USB_WAKE_FLAG_REMOTE_WAKEUP_EN
+        | USB_WAKE_FLAG_RESUME_SENT
+        | USB_WAKE_FLAG_RESUMED_OK
+        | USB_WAKE_FLAG_PRESS_OK
+        | USB_WAKE_FLAG_RELEASE_OK
+    )
+
+    def fake_write_ok(mtype: MsgType, seq: int, payload: bytes = b"") -> None:
+        assert mtype == MsgType.USB_WAKE
+        assert payload == b""
+        link._handle_rx_frame(MsgType.ACK, seq, struct.pack("<HHB", seq, 512, 0))
+        link._handle_rx_frame(MsgType.DONE, seq, struct.pack("<HIHB", seq, 82, ok_flags, int(UsbWakeRc.OK)))
+
+    link._write_frame = fake_write_ok  # type: ignore[method-assign]
+    res = link.usb_wake()
+    assert res.ok is True
+    assert res.rc == UsbWakeRc.OK
+    assert res.elapsed_ms == 82
+    assert res.usb_mounted is True
+    assert res.was_suspended is True
+    assert res.remote_wakeup_en is True
+    assert res.resume_sent is True
+    assert res.resumed_ok is True
+    assert res.press_ok is True
+    assert res.release_ok is True
+
+    # 2. Resume timeout path
+    to_flags = USB_WAKE_FLAG_USB_MOUNTED | USB_WAKE_FLAG_WAS_SUSPENDED | USB_WAKE_FLAG_RESUME_SENT
+
+    def fake_write_timeout(mtype: MsgType, seq: int, payload: bytes = b"") -> None:
+        link._handle_rx_frame(MsgType.ACK, seq, struct.pack("<HHB", seq, 512, 0))
+        link._handle_rx_frame(
+            MsgType.DONE, seq, struct.pack("<HIHB", seq, 251, to_flags, int(UsbWakeRc.RESUME_TIMEOUT))
+        )
+
+    link._write_frame = fake_write_timeout  # type: ignore[method-assign]
+    res_to = link.usb_wake()
+    assert res_to.ok is False
+    assert res_to.rc == UsbWakeRc.RESUME_TIMEOUT
+    assert res_to.was_suspended is True
+    assert res_to.resume_sent is True
+    assert res_to.resumed_ok is False
+    assert res_to.press_ok is False
+
+
+def test_hardware_driver_wake_screen_prefers_usb_and_optional_ble_fallback() -> None:
+    from PIL import Image
+    from toco.core.types import DeviceError
+    from toco.devices.hardware.driver import HardwareDriver
+    from toco.devices.hardware.esp32_link import DoneReceipt, HelloInfo, StatusInfo, UsbWakeResult
+    from toco.devices.hardware.protocol import BleOp, BleState, PlayerState, UsbWakeRc
+
+    class FakeLink:
+        port = "/dev/fake-esp32"
+
+        def __init__(self) -> None:
+            self.usb_wake_ok = True
+            self.ble_state = BleState.IDLE
+            self.usb_suspended = False
+            self.remote_wakeup_en = True
+            self.ble_ops: list[BleOp] = []
+            self.key_seqs: list[list[object]] = []
+            self.usb_wake_calls = 0
+
+        def open(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def hello(self) -> HelloInfo:
+            return HelloInfo(
+                fw_version="0.2.0",
+                max_contacts=5,
+                ring_cap=512,
+                usb_mounted=True,
+                ble_state=self.ble_state,
+                persona_id="test_persona",
+            )
+
+        def status(self) -> StatusInfo:
+            return StatusInfo(
+                usb_mounted=True,
+                ble_state=self.ble_state,
+                player_state=PlayerState.IDLE,
+                active_contacts=0,
+                free_frames=512,
+                uptime_ms=4200,
+                usb_suspended=self.usb_suspended,
+                remote_wakeup_en=self.remote_wakeup_en,
+            )
+
+        def usb_wake(self, timeout_s: float = 3.0) -> UsbWakeResult:
+            self.usb_wake_calls += 1
+            if self.usb_wake_ok:
+                return UsbWakeResult(
+                    ok=True,
+                    rc=UsbWakeRc.OK,
+                    elapsed_ms=39,
+                    flags=0x70,
+                    usb_mounted=True,
+                    was_suspended=False,
+                    remote_wakeup_en=self.remote_wakeup_en,
+                    resume_sent=False,
+                    resumed_ok=False,
+                    press_ok=True,
+                    release_ok=True,
+                )
+            return UsbWakeResult(
+                ok=False,
+                rc=UsbWakeRc.RESUME_TIMEOUT,
+                elapsed_ms=252,
+                flags=0x45,
+                usb_mounted=True,
+                was_suspended=True,
+                remote_wakeup_en=False,
+                resume_sent=True,
+                resumed_ok=False,
+                press_ok=False,
+                release_ok=False,
+            )
+
+        def ble_ctrl(self, op: BleOp, timeout_s: float = 2.0) -> BleState:
+            self.ble_ops.append(op)
+            if op == BleOp.CONNECT:
+                self.ble_state = BleState.CONNECTED
+            elif op == BleOp.DISCONNECT:
+                self.ble_state = BleState.IDLE
+            return self.ble_state
+
+        def send_key_seq(self, events, timeout_s: float = 5.0) -> DoneReceipt:
+            self.key_seqs.append(list(events))
+            return DoneReceipt(seq=7, elapsed_ms=41, frames_played=len(events), final_state=0)
+
+    class FakeGrabber:
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def grab_image(self, *, crop_content: bool = True, wait_fresh: bool = True) -> Image.Image:
+            return Image.new("RGB", (486, 1080), (20, 20, 20))
+
+    drv = HardwareDriver(esp32_port="/dev/fake-esp32", uvc_device_index=0, allow_ble_keyboard=False)
+    fake_link = FakeLink()
+    drv.link = fake_link  # type: ignore[assignment]
+    drv.grabber = FakeGrabber()  # type: ignore[assignment]
+    drv.open()
+
+    # 1. Default wake_screen uses USB HID 0x83 with zero BLE traffic
+    out = drv.wake_screen()
+    assert out["ok"] is True
+    assert out["transport"] == "usb_hid"
+    assert out["elapsed_ms"] == 39
+    assert fake_link.usb_wake_calls == 1
+    assert fake_link.ble_ops == []
+    assert fake_link.key_seqs == []
+
+    # 2. press_key("wake") in pure-touch mode also routes via USB HID 0x83
+    drv.press_key("wake")
+    assert fake_link.usb_wake_calls == 2
+    assert fake_link.ble_ops == []
+
+    # 3. check_health exposes usb_suspended and remote_wakeup_en
+    health = drv.check_health()
+    assert health["ok"] is True
+    assert health["fw_version"] == "0.2.0"
+    assert health["usb_suspended"] is False
+    assert health["remote_wakeup_en"] is True
+
+    # 4. USB failure with allow_ble_fallback=False raises DeviceError cleanly
+    fake_link.usb_wake_ok = False
+    with pytest.raises(DeviceError, match="RESUME_TIMEOUT"):
+        drv.wake_screen(allow_ble_fallback=False)
+
+    # 5. USB failure with allow_ble_fallback=True falls back to BLE HID 0x83 and auto-disconnects
+    out_ble = drv.wake_screen(allow_ble_fallback=True, auto_disconnect_ble=True)
+    assert out_ble["ok"] is True
+    assert out_ble["transport"] == "ble_hid"
+    assert out_ble["auto_disconnected"] is True
+    assert fake_link.ble_ops == [BleOp.CONNECT, BleOp.DISCONNECT]
+    assert len(fake_link.key_seqs) == 1
+    assert fake_link.key_seqs[0][0].kind == KeyKind.SYSCTRL
+
+
+def test_dual_profile_wire_protocol_and_ios_mouse_kbd_codecs() -> None:
+    from toco.devices.hardware.esp32_link import Esp32Link
+    from toco.devices.hardware.protocol import (
+        MouseOp,
+        OsProfile,
+        USB_WAKE_FLAG_PRESS_OK,
+        USB_WAKE_FLAG_RELEASE_OK,
+        USB_WAKE_FLAG_USB_MOUNTED,
+        UsbAction,
+        UsbWakeRc,
+        pack_usb_key_combo,
+        pack_usb_mouse_click,
+        pack_usb_mouse_drag,
+        pack_usb_mouse_move,
+        pack_usb_mouse_reset,
+        pack_usb_mouse_scroll,
+    )
+
+    # 1. Verify exact byte layouts for iOS mouse & key combo packers
+    assert pack_usb_mouse_reset(frames=18, step_ms=8) == struct.pack("<BBB", int(MouseOp.RESET), 18, 8)
+    assert pack_usb_mouse_move(-120, 340, max_step=5, step_ms=8, buttons=1) == struct.pack(
+        "<BhhBBB", int(MouseOp.MOVE), -120, 340, 5, 8, 1
+    )
+    assert pack_usb_mouse_click(buttons=1, hold_ms=65, count=2) == struct.pack("<BBHB", int(MouseOp.CLICK), 1, 65, 2)
+    assert pack_usb_mouse_scroll(vertical=-10, horizontal=3, step_ms=16) == struct.pack(
+        "<BhhB", int(MouseOp.SCROLL), -10, 3, 16
+    )
+    assert pack_usb_mouse_drag(0, 200, max_step=4, step_ms=8, pre_hold_ms=70, post_hold_ms=50) == struct.pack(
+        "<BhhBBHH", int(MouseOp.DRAG), 0, 200, 4, 8, 70, 50
+    )
+    assert pack_usb_key_combo(modifier=0x08, keycodes=(0x0B,), hold_ms=60) == struct.pack(
+        "<B6BH", 0x08, 0x0B, 0, 0, 0, 0, 0, 60
+    )
+
+    # 2. Verify Esp32Link get_profile / set_profile / usb_action / usb_mouse_* / usb_key_combo
+    link = Esp32Link(port="/dev/fake-esp32")
+    state = {"profile": OsProfile.ANDROID, "sent": []}
+
+    def fake_write(mtype: MsgType, seq: int, payload: bytes = b"") -> None:
+        state["sent"].append((mtype, payload))
+        if mtype == MsgType.HELLO:
+            rsp = struct.pack("<BBBBHBB", 0, 3, 0, 5, 512, 1, 1) + b"test".ljust(32, b"\x00") + bytes([int(state["profile"])])
+            link._handle_rx_frame(MsgType.HELLO_ACK, seq, rsp)
+            return
+        if mtype == MsgType.STATUS:
+            rsp = struct.pack("<BBBBHIBBB", 1, 1, 0, 0, 512, 9999, 0, 1, int(state["profile"]))
+            link._handle_rx_frame(MsgType.STATUS_RSP, seq, rsp)
+            return
+        if mtype == MsgType.GET_PROFILE:
+            pid = 0x4002 if state["profile"] == OsProfile.IOS else 0x4001
+            rsp = struct.pack("<BBBBHHBB", int(state["profile"]), 1, 0, 1, 0x1209, pid, 0, 0)
+            link._handle_rx_frame(MsgType.PROFILE_RSP, seq, rsp)
+            return
+        if mtype == MsgType.SET_PROFILE:
+            tgt = OsProfile(payload[0])
+            changed = tgt != state["profile"]
+            state["profile"] = tgt
+            pid = 0x4002 if tgt == OsProfile.IOS else 0x4001
+            rsp = struct.pack("<BBBBHHBB", int(tgt), 1, 0, 1, 0x1209, pid, 1 if changed else 0, 1 if changed else 0)
+            link._handle_rx_frame(MsgType.PROFILE_RSP, seq, rsp)
+            return
+        if mtype in (MsgType.USB_ACTION, MsgType.USB_KEY_COMBO):
+            flags = USB_WAKE_FLAG_USB_MOUNTED | USB_WAKE_FLAG_PRESS_OK | USB_WAKE_FLAG_RELEASE_OK
+            link._handle_rx_frame(MsgType.ACK, seq, struct.pack("<HHB", seq, 512, 0))
+            link._handle_rx_frame(MsgType.DONE, seq, struct.pack("<HIHB", seq, 46, flags, int(UsbWakeRc.OK)))
+            return
+        if mtype == MsgType.USB_MOUSE:
+            link._handle_rx_frame(MsgType.ACK, seq, struct.pack("<HHB", seq, 512, 0))
+            link._handle_rx_frame(MsgType.DONE, seq, struct.pack("<HIHB", seq, 144, 18, int(UsbWakeRc.OK)))
+            return
+        raise AssertionError(f"Unexpected msg {mtype}")
+
+    link._write_frame = fake_write  # type: ignore[method-assign]
+
+    h0 = link.hello()
+    assert h0.fw_version == "0.3.0"
+    assert h0.os_profile == OsProfile.ANDROID
+    p0 = link.get_profile()
+    assert p0.profile == OsProfile.ANDROID and p0.pid == 0x4001 and p0.changed is False
+
+    # Same profile -> no reboot
+    p_same = link.set_profile(OsProfile.ANDROID, wait_reboot=False)
+    assert p_same.changed is False and p_same.rebooting is False
+
+    # Switch to IOS -> rebooting=True & hello/status reflect IOS
+    p_ios = link.set_profile(OsProfile.IOS, wait_reboot=False)
+    assert p_ios.profile == OsProfile.IOS and p_ios.pid == 0x4002 and p_ios.changed is True and p_ios.rebooting is True
+    assert link.status().os_profile == OsProfile.IOS
+
+    # Actions, mouse & key combo round-trip
+    act = link.usb_sleep()
+    assert act.ok is True and act.press_ok is True and act.release_ok is True
+    assert state["sent"][-1] == (MsgType.USB_ACTION, struct.pack("<B", int(UsbAction.SLEEP)))
+
+    m_rst = link.usb_mouse_reset()
+    assert m_rst.ok is True and m_rst.frames_sent == 18
+
+    m_mv = link.usb_mouse_move(100, -50, max_step=5)
+    assert m_mv.ok is True
+
+    kc = link.usb_key_combo(modifier=0x08, keycodes=(0x0B,))
+    assert kc.ok is True and kc.press_ok is True
+
+
+def test_hardware_driver_sleep_screen_and_os_profile_health() -> None:
+    from PIL import Image
+    from toco.devices.hardware.driver import HardwareDriver
+    from toco.devices.hardware.esp32_link import HelloInfo, StatusInfo, UsbWakeResult
+    from toco.devices.hardware.protocol import BleState, OsProfile, PlayerState, UsbAction, UsbWakeRc
+
+    class FakeLink:
+        port = "/dev/fake-esp32"
+
+        def __init__(self) -> None:
+            self.actions: list[UsbAction] = []
+
+        def open(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def hello(self) -> HelloInfo:
+            return HelloInfo("0.3.0", 5, 512, True, BleState.IDLE, "persona", os_profile=OsProfile.ANDROID)
+
+        def status(self) -> StatusInfo:
+            return StatusInfo(True, BleState.IDLE, PlayerState.IDLE, 0, 512, 1000, False, True, OsProfile.ANDROID)
+
+        def usb_action(self, action: UsbAction, timeout_s: float = 3.0) -> UsbWakeResult:
+            self.actions.append(action)
+            return UsbWakeResult(True, UsbWakeRc.OK, 46, 0x70, True, False, True, False, False, True, True)
+
+    class FakeGrabber:
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def grab_image(self, *, crop_content: bool = True, wait_fresh: bool = True) -> Image.Image:
+            return Image.new("RGB", (486, 1080), (20, 20, 20))
+
+    drv = HardwareDriver(esp32_port="/dev/fake-esp32", uvc_device_index=0, allow_ble_keyboard=False)
+    fake = FakeLink()
+    drv.link = fake  # type: ignore[assignment]
+    drv.grabber = FakeGrabber()  # type: ignore[assignment]
+    drv.open()
+
+    out = drv.sleep_screen()
+    assert out["ok"] is True and out["action"] == "SLEEP"
+    drv.press_key("sleep")
+    assert fake.actions == [UsbAction.SLEEP, UsbAction.SLEEP]
+    h = drv.check_health()
+    assert h["os_profile"] == "ANDROID" and h["fw_version"] == "0.3.0"

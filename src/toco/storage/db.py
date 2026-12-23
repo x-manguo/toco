@@ -140,32 +140,63 @@ class RunStore:
         now = _utc_now()
         meta_str = json.dumps(metadata or {}, ensure_ascii=False)
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO sessions (session_id, root_run_id, title, status, started_at, metadata_json)
-                VALUES (?, ?, ?, 'active', ?, ?)
-                """,
-                (session_id, root_run_id, title, now, meta_str),
-            )
-            self._conn.execute(
-                """
-                INSERT INTO run_records (
-                    run_id, session_id, parent_id, seq, kind, name, status,
-                    started_at, summary, input_json
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO sessions (session_id, root_run_id, title, status, started_at, metadata_json)
+                    VALUES (?, ?, ?, 'active', ?, ?)
+                    """,
+                    (session_id, root_run_id, title, now, meta_str),
                 )
-                VALUES (?, ?, NULL, 1, 'session', ?, 'running', ?, ?, ?)
-                """,
-                (root_run_id, session_id, title or "session", now, title or "Active session", meta_str),
-            )
-            self._conn.execute(
-                """
-                INSERT INTO task_states (session_id, goal, notes_json, plan_json, status, updated_at)
-                VALUES (?, ?, '[]', '[]', 'active', ?)
-                """,
-                (session_id, title, now),
-            )
-            self._conn.commit()
+                self._conn.execute(
+                    """
+                    INSERT INTO run_records (
+                        run_id, session_id, parent_id, seq, kind, name, status,
+                        started_at, summary, input_json
+                    )
+                    VALUES (?, ?, NULL, 1, 'session', ?, 'running', ?, ?, ?)
+                    """,
+                    (root_run_id, session_id, title or "session", now, title or "Active session", meta_str),
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO task_states (session_id, goal, notes_json, plan_json, status, updated_at)
+                    VALUES (?, ?, '[]', '[]', 'active', ?)
+                    """,
+                    (session_id, title, now),
+                )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
         return session_id, root_run_id
+
+    def close_session(self, session_id: str, *, status: str = "completed") -> None:
+        """Mark an active session and its root RunRecord as ended."""
+        now = _utc_now()
+        with self._lock:
+            try:
+                self._conn.execute(
+                    """
+                    UPDATE sessions
+                    SET status = ?, ended_at = COALESCE(ended_at, ?)
+                    WHERE session_id = ?
+                    """,
+                    (status, now, session_id),
+                )
+                self._conn.execute(
+                    """
+                    UPDATE run_records
+                    SET status = CASE WHEN status = 'running' THEN ? ELSE status END,
+                        ended_at = COALESCE(ended_at, ?)
+                    WHERE session_id = ? AND parent_id IS NULL
+                    """,
+                    ("ok" if status == "completed" else status, now, session_id),
+                )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
 
     def get_latest_session(self) -> dict[str, Any] | None:
         with self._lock:
@@ -189,29 +220,33 @@ class RunStore:
         now = _utc_now()
         input_str = json.dumps(input_data or {}, ensure_ascii=False, default=str)
         with self._lock:
-            if parent_id is not None:
-                row = self._conn.execute(
-                    "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM run_records WHERE parent_id = ?",
-                    (parent_id,),
-                ).fetchone()
-                seq = int(row["max_seq"]) + 1
+            try:
+                if parent_id is not None:
+                    row = self._conn.execute(
+                        "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM run_records WHERE parent_id = ?",
+                        (parent_id,),
+                    ).fetchone()
+                    seq = int(row["max_seq"]) + 1
+                    self._conn.execute(
+                        "UPDATE run_records SET child_count = child_count + 1 WHERE run_id = ?",
+                        (parent_id,),
+                    )
+                else:
+                    seq = 1
                 self._conn.execute(
-                    "UPDATE run_records SET child_count = child_count + 1 WHERE run_id = ?",
-                    (parent_id,),
+                    """
+                    INSERT INTO run_records (
+                        run_id, session_id, parent_id, seq, kind, name, status,
+                        started_at, summary, input_json
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?)
+                    """,
+                    (run_id, session_id, parent_id, seq, kind, name, now, summary, input_str),
                 )
-            else:
-                seq = 1
-            self._conn.execute(
-                """
-                INSERT INTO run_records (
-                    run_id, session_id, parent_id, seq, kind, name, status,
-                    started_at, summary, input_json
-                )
-                VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?)
-                """,
-                (run_id, session_id, parent_id, seq, kind, name, now, summary, input_str),
-            )
-            self._conn.commit()
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
         return run_id
 
     def finish_run(
@@ -228,16 +263,20 @@ class RunStore:
         out_str = json.dumps(output_data or {}, ensure_ascii=False, default=str)
         art_str = json.dumps(artifacts or {}, ensure_ascii=False, default=str)
         with self._lock:
-            self._conn.execute(
-                """
-                UPDATE run_records
-                SET status = ?, ended_at = ?, duration_ms = ?, summary = ?,
-                    output_json = ?, artifacts_json = ?
-                WHERE run_id = ?
-                """,
-                (status, now, round(float(duration_ms), 2), summary, out_str, art_str, run_id),
-            )
-            self._conn.commit()
+            try:
+                self._conn.execute(
+                    """
+                    UPDATE run_records
+                    SET status = ?, ended_at = ?, duration_ms = ?, summary = ?,
+                        output_json = ?, artifacts_json = ?
+                    WHERE run_id = ?
+                    """,
+                    (status, now, round(float(duration_ms), 2), summary, out_str, art_str, run_id),
+                )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
 
     def record_model_call(
         self,
@@ -255,31 +294,35 @@ class RunStore:
     ) -> str:
         call_id = _new_id("mc")
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO model_calls (
-                    call_id, session_id, run_id, model, endpoint,
-                    input_tokens, output_tokens, latency_ms, cost_usd,
-                    api_ok, http_status, created_at
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO model_calls (
+                        call_id, session_id, run_id, model, endpoint,
+                        input_tokens, output_tokens, latency_ms, cost_usd,
+                        api_ok, http_status, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        call_id,
+                        session_id,
+                        run_id,
+                        model,
+                        endpoint,
+                        int(input_tokens),
+                        int(output_tokens),
+                        round(float(latency_ms), 2),
+                        float(cost_usd),
+                        1 if api_ok else 0,
+                        http_status,
+                        _utc_now(),
+                    ),
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    call_id,
-                    session_id,
-                    run_id,
-                    model,
-                    endpoint,
-                    int(input_tokens),
-                    int(output_tokens),
-                    round(float(latency_ms), 2),
-                    float(cost_usd),
-                    1 if api_ok else 0,
-                    http_status,
-                    _utc_now(),
-                ),
-            )
-            self._conn.commit()
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
         return call_id
 
     def get_session_totals(self, session_id: str) -> dict[str, Any]:
@@ -324,6 +367,7 @@ class RunStore:
         *,
         mode: str = "children",
         only_abnormal: bool = False,
+        limit: int | None = None,
     ) -> dict[str, Any]:
         """Folder-style progressive drill-down over RunRecords.
 
@@ -401,10 +445,17 @@ class RunStore:
             item["gap_since_prev_ms"] = _compute_gap_ms(prev_end, item.get("started_at"))
             prev_end = item.get("ended_at") or item.get("started_at")
             children.append(item)
+        total_children = len(children)
+        truncated_earlier = 0
+        if limit is not None and limit > 0 and total_children > limit:
+            truncated_earlier = total_children - limit
+            children = children[-limit:]
         return {
             "mode": "children",
             "only_abnormal": only_abnormal,
             "node": header,
+            "total_children": total_children,
+            "truncated_earlier": truncated_earlier,
             "children": children,
         }
 
@@ -436,27 +487,31 @@ class RunStore:
     def save_task_state(self, state: TaskState) -> TaskState:
         state.updated_at = _utc_now()
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO task_states (session_id, goal, notes_json, plan_json, status, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(session_id) DO UPDATE SET
-                    goal = excluded.goal,
-                    notes_json = excluded.notes_json,
-                    plan_json = excluded.plan_json,
-                    status = excluded.status,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    state.session_id,
-                    state.goal,
-                    json.dumps(state.notes, ensure_ascii=False),
-                    json.dumps(state.plan, ensure_ascii=False),
-                    state.status,
-                    state.updated_at,
-                ),
-            )
-            self._conn.commit()
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO task_states (session_id, goal, notes_json, plan_json, status, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(session_id) DO UPDATE SET
+                        goal = excluded.goal,
+                        notes_json = excluded.notes_json,
+                        plan_json = excluded.plan_json,
+                        status = excluded.status,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        state.session_id,
+                        state.goal,
+                        json.dumps(state.notes, ensure_ascii=False),
+                        json.dumps(state.plan, ensure_ascii=False),
+                        state.status,
+                        state.updated_at,
+                    ),
+                )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
         return state
 
     def get_subtask_state(self, scope_key: str = "active") -> dict[str, Any] | None:
@@ -477,17 +532,65 @@ class RunStore:
         now = _utc_now()
         payload = json.dumps(state_dict, ensure_ascii=False)
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO subtask_states (scope_key, state_json, updated_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(scope_key) DO UPDATE SET
-                    state_json = excluded.state_json,
-                    updated_at = excluded.updated_at
-                """,
-                (scope_key, payload, now),
-            )
-            self._conn.commit()
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO subtask_states (scope_key, state_json, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(scope_key) DO UPDATE SET
+                        state_json = excluded.state_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (scope_key, payload, now),
+                )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def update_subtask_state(
+        self,
+        updater: Any,
+        *,
+        scope_key: str = "active",
+    ) -> dict[str, Any]:
+        """Atomically read-modify-write `subtask_states` inside a `BEGIN IMMEDIATE` transaction."""
+        now = _utc_now()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT state_json FROM subtask_states WHERE scope_key = ?",
+                    (scope_key,),
+                ).fetchone()
+                current: dict[str, Any] | None = None
+                if row:
+                    try:
+                        parsed = json.loads(row["state_json"])
+                        if isinstance(parsed, dict):
+                            current = parsed
+                    except Exception:
+                        current = None
+                updated = updater(current)
+                if not isinstance(updated, dict):
+                    raise ValueError("update_subtask_state updater must return a dict")
+                payload = json.dumps(updated, ensure_ascii=False)
+                self._conn.execute(
+                    """
+                    INSERT INTO subtask_states (scope_key, state_json, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(scope_key) DO UPDATE SET
+                        state_json = excluded.state_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (scope_key, payload, now),
+                )
+                self._conn.commit()
+                return updated
+            except Exception:
+                self._conn.rollback()
+                raise
 
     @staticmethod
     def _row_to_run(row: sqlite3.Row) -> dict[str, Any]:

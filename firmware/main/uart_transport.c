@@ -6,6 +6,7 @@
 #include "freertos/task.h"
 #include "driver/gpio.h"
 #include "driver/uart.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 
 #include "generated_persona.h"
@@ -76,8 +77,9 @@ void uart_send_event(uint8_t event_code, uint32_t detail) {
 }
 
 static void handle_hello(uint16_t seq) {
-    /* fw_ver(3B) | max_contacts(1B) | ring_cap(2B) | usb_mounted(1B) | ble_state(1B) | persona_id(32B) */
-    uint8_t p[40];
+    /* fw_ver(3B) | max_contacts(1B) | ring_cap(2B) | usb_mounted(1B) | ble_state(1B)
+     * | persona_id(32B) | os_profile(1B) */
+    uint8_t p[41];
     memset(p, 0, sizeof(p));
     p[0] = TOCO_FW_VER_MAJOR;
     p[1] = TOCO_FW_VER_MINOR;
@@ -87,19 +89,65 @@ static void handle_hello(uint16_t seq) {
     p[6] = usb_touch_hid_is_mounted() ? 1U : 0U;
     p[7] = (uint8_t)ble_kbd_get_state();
     strncpy((char *)&p[8], TOCO_PERSONA_ID, 31);
+    p[40] = (uint8_t)usb_hid_get_profile();
     uart_send_raw(TOCO_MSG_HELLO_ACK, seq, p, sizeof(p));
 }
 
 static void handle_status(uint16_t seq) {
-    /* usb_mounted(1B) | ble_state(1B) | player_state(1B) | active_contacts(1B) | free_frames(2B) | uptime_ms(4B) */
-    uint8_t p[10];
+    /* usb_mounted(1B) | ble_state(1B) | player_state(1B) | active_contacts(1B)
+     * | free_frames(2B) | uptime_ms(4B) | usb_suspended(1B) | remote_wakeup_en(1B) | os_profile(1B) */
+    uint8_t p[13];
     p[0] = usb_touch_hid_is_mounted() ? 1U : 0U;
     p[1] = (uint8_t)ble_kbd_get_state();
     p[2] = (uint8_t)touch_player_get_state();
     p[3] = touch_player_active_contacts();
     toco_wr_u16_le(&p[4], touch_player_free_frames());
     toco_wr_u32_le(&p[6], (uint32_t)(esp_timer_get_time() / 1000LL));
+    p[10] = usb_touch_hid_is_suspended() ? 1U : 0U;
+    p[11] = usb_touch_hid_remote_wakeup_enabled() ? 1U : 0U;
+    p[12] = (uint8_t)usb_hid_get_profile();
     uart_send_raw(TOCO_MSG_STATUS_RSP, seq, p, sizeof(p));
+}
+
+static void send_profile_rsp(uint16_t seq, toco_os_profile_t prof, bool changed, bool rebooting) {
+    /* profile(1B) | usb_mounted(1B) | usb_suspended(1B) | remote_wakeup_en(1B)
+     * | vid(2B) | pid(2B) | changed(1B) | rebooting(1B) */
+    uint8_t p[10];
+    uint16_t vid = (prof == TOCO_OS_PROFILE_IOS) ? TOCO_USB_IOS_VID : TOCO_USB_VID;
+    uint16_t pid = (prof == TOCO_OS_PROFILE_IOS) ? TOCO_USB_IOS_PID : TOCO_USB_ANDROID_PID;
+    p[0] = (uint8_t)prof;
+    p[1] = usb_touch_hid_is_mounted() ? 1U : 0U;
+    p[2] = usb_touch_hid_is_suspended() ? 1U : 0U;
+    p[3] = usb_touch_hid_remote_wakeup_enabled() ? 1U : 0U;
+    toco_wr_u16_le(&p[4], vid);
+    toco_wr_u16_le(&p[6], pid);
+    p[8] = changed ? 1U : 0U;
+    p[9] = rebooting ? 1U : 0U;
+    uart_send_raw(TOCO_MSG_PROFILE_RSP, seq, p, sizeof(p));
+}
+
+static void handle_get_profile(uint16_t seq) {
+    send_profile_rsp(seq, usb_hid_get_profile(), false, false);
+}
+
+static void handle_set_profile(uint16_t seq, const uint8_t *payload, uint16_t payload_len) {
+    if (payload_len < 1U || payload[0] > (uint8_t)TOCO_OS_PROFILE_IOS) {
+        uart_send_err(seq, TOCO_ERR_BAD_FORMAT, (payload_len >= 1U) ? payload[0] : 0xFFFFU);
+        return;
+    }
+    toco_os_profile_t target = (toco_os_profile_t)payload[0];
+    if (target == usb_hid_get_profile()) {
+        send_profile_rsp(seq, target, false, false);
+        return;
+    }
+    if (!usb_hid_save_profile_nvs(target)) {
+        uart_send_err(seq, TOCO_ERR_INVALID_STATE, (uint16_t)target);
+        return;
+    }
+    send_profile_rsp(seq, target, true, true);
+    uart_wait_tx_done(TOCO_UART_NUM, pdMS_TO_TICKS(50));
+    vTaskDelay(pdMS_TO_TICKS(60));
+    esp_restart();
 }
 
 static void dispatch_frame(uint8_t msg_type, uint16_t seq, const uint8_t *payload, uint16_t payload_len) {
@@ -110,11 +158,29 @@ static void dispatch_frame(uint8_t msg_type, uint16_t seq, const uint8_t *payloa
         case TOCO_MSG_STATUS:
             handle_status(seq);
             break;
+        case TOCO_MSG_GET_PROFILE:
+            handle_get_profile(seq);
+            break;
+        case TOCO_MSG_SET_PROFILE:
+            handle_set_profile(seq, payload, payload_len);
+            break;
         case TOCO_MSG_TOUCH_STREAM:
             touch_player_handle_stream(seq, payload, payload_len);
             break;
         case TOCO_MSG_TOUCH_KEEPALIVE:
             touch_player_handle_keepalive(seq, payload, payload_len);
+            break;
+        case TOCO_MSG_USB_WAKE:
+            usb_hid_handle_wake(seq);
+            break;
+        case TOCO_MSG_USB_ACTION:
+            usb_hid_handle_action(seq, payload, payload_len);
+            break;
+        case TOCO_MSG_USB_MOUSE:
+            usb_hid_handle_mouse(seq, payload, payload_len);
+            break;
+        case TOCO_MSG_USB_KEY_COMBO:
+            usb_hid_handle_key_combo(seq, payload, payload_len);
             break;
         case TOCO_MSG_KEY_SEQ:
             ble_kbd_handle_key_seq(seq, payload, payload_len);
@@ -123,6 +189,7 @@ static void dispatch_frame(uint8_t msg_type, uint16_t seq, const uint8_t *payloa
             ble_kbd_handle_ctrl(seq, payload, payload_len);
             break;
         case TOCO_MSG_ABORT:
+            usb_hid_abort();
             ble_kbd_abort();
             touch_player_abort(seq, true);
             break;

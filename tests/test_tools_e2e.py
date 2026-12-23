@@ -200,22 +200,15 @@ def test_full_action_and_readonly_workflow(tmp_path: Path):
         assert obs2.ok
         assert rt.store.get_task_state(rt.session_id).status == "active"
 
-        # 5. roadbook, note, build_collage, progressive inspect_run + view_image
-        rb_list = rt.readonly.read_roadbook()
-        assert rb_list.ok and "android_common" in rb_list.data["roadbooks"]["shipped"]
-        rb = rt.readonly.read_roadbook("android_common")
-        assert rb.ok and "A3" in rb.data["content"]
-
-        rt.readonly.note("set_goal", content="打开设置并检查网络")
-        rt.readonly.note("append", content="已进入网络页面")
-        note_res = rt.readonly.note("read")
-        assert note_res.data["goal"] == "打开设置并检查网络" and len(note_res.data["notes"]) == 2
-
-        col = rt.readonly.build_collage([obs.screenshot_id, t1.screenshot_id], labels=["1. Start", "2. After Tap"])
-        assert col.ok and col.screenshot_id
+        # 5. folder roadbook query + progressive inspect_run + view_image
+        rb_list = rt.roadbook_v2.query_roadbook()
+        assert rb_list["found"] is True and rb_list["tier"] == "catalog"
+        assert any(a["slug"] == "android_settings" for a in rb_list["apps"])
+        rb = rt.roadbook_v2.query_roadbook("android_settings", use_decision_rerank=False)
+        assert rb["found"] is True and rb["tier"] == "app_folder"
 
         tree = rt.readonly.inspect_run("latest", mode="children")
-        assert tree.ok and len(tree.data["children"]) >= 8
+        assert tree.ok and len(tree.data["children"]) >= 7
         tap_detail = rt.readonly.inspect_run(t1.run_id, mode="detail")
         assert tap_detail.ok and "crosshair_preview_id" in tap_detail.data["artifacts"]
 
@@ -263,45 +256,35 @@ def test_write_and_read_roadbook_lifecycle(tmp_path: Path):
         session_title="roadbook_rw",
     )
     try:
-        # 1. Draft into pending tier
-        w_pending = rt.readonly.write_roadbook(
-            "demo_app",
-            "# Demo App 操作路书\n\n## 页面与控件胖目录树\n- [分页] 首页",
-            tier="pending",
+        # 1. Create folder roadbook with structured pages + user tip
+        w_res = rt.roadbook_v2.save_app_roadbook(
+            slug="demo_app",
+            app_name="Demo App",
+            alias="demo",
+            packages=["com.example.demo"],
+            index_body="# Demo App 操作导航\n\n## 页面导航地图\n- `home`：首页\n",
+            pages={
+                "home": {
+                    "title": "首页",
+                    "parent": "",
+                    "path": "首页",
+                    "summary": "Demo App 主页入口",
+                    "aliases": ["主页", "首页"],
+                    "body": "# 首页\n- 按钮：星标",
+                }
+            },
         )
-        assert w_pending.ok is True and w_pending.data["tier"] == "pending" and w_pending.data["created"] is True
+        assert w_res["ok"] is True and w_res["total_pages"] == 1
 
-        r_pending = rt.readonly.read_roadbook("demo_app", tier="pending")
-        assert r_pending.ok is True and "胖目录树" in r_pending.data["content"]
+        tip_res = rt.roadbook_v2.add_user_tip("demo_app", "默认按综合排序查看")
+        assert tip_res["ok"] is True and tip_res["added"] is True
 
-        # 2. Promote/publish into local tier and confirm `auto` prefers local over pending
-        w_local = rt.readonly.write_roadbook(
-            "demo_app.md",
-            "# Demo App 操作路书（已审核）\n\n## 页面与控件胖目录树\n- [分页] 首页\n  - [按钮] 星标",
-            tier="local",
-        )
-        assert w_local.ok is True and w_local.data["name"] == "demo_app" and w_local.data["tier"] == "local"
+        r_q = rt.roadbook_v2.query_roadbook("demo_app", pages=["home"], use_decision_rerank=False)
+        assert r_q["found"] is True and r_q["tier"] == "app_folder"
+        assert "默认按综合排序查看" in r_q["user_tips"]
+        assert "星标" in r_q["pages"][0]["content"]
 
-        r_auto = rt.readonly.read_roadbook("demo_app")
-        assert r_auto.ok is True and r_auto.data["tier"] == "local" and "已审核" in r_auto.data["content"]
-
-        # 3. Overwrite updates cleanly
-        w_upd = rt.readonly.write_roadbook("demo_app", "# Demo App v2\nupdated", tier="local")
-        assert w_upd.ok is True and w_upd.data["created"] is False
-        assert "v2" in rt.readonly.read_roadbook("demo_app").data["content"]
-
-        # 4. Security & validation checks: block shipped tier, traversal, and empty content
-        bad_tier = rt.readonly.write_roadbook("demo_app", "# hi", tier="shipped")  # type: ignore[arg-type]
-        assert bad_tier.ok is False and bad_tier.error_code == "validation_error"
-
-        for bad_name in ("", "../escape", "a/b", ".hidden", "bad:name"):
-            res = rt.readonly.write_roadbook(bad_name, "# hi", tier="local")
-            assert res.ok is False and res.error_code == "validation_error"
-
-        bad_empty = rt.readonly.write_roadbook("demo_app", "   \n  ", tier="local")
-        assert bad_empty.ok is False and bad_empty.error_code == "validation_error"
-
-        # 5. Explorer subagent markdown exists in plugin directory with expected frontmatter
+        # 2. Explorer subagent markdown exists in plugin directory with expected frontmatter
         explorer_md = Path(__file__).resolve().parents[1] / ".agents/plugins/toco/agents/toco-explorer.md"
         assert explorer_md.is_file()
         txt = explorer_md.read_text(encoding="utf-8")

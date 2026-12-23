@@ -1,9 +1,6 @@
-"""Shared Decision-1 visual judge & crosshair target verification primitives.
+"""Shared Decision visual crosshair target verification primitive.
 
-Used uniformly across all 3 layers:
-- Layer 1: `decide(...)` readonly tool & `locate/tap(..., verify_target=True)`
-- Layer 2: `move_until(...)` arrival/state checks
-- Layer 3: `run_plan(...)` post-step `expect` audits, `repeat_until` guards, and `branch` routers
+Used by `tap/long_press/touch_down(..., verify_target=True)` and `readonly.locate(..., verify_target=True)`.
 """
 from __future__ import annotations
 
@@ -12,23 +9,15 @@ from typing import Any
 from PIL import Image, ImageDraw
 
 from toco.core.coords import norm_box_to_pixel, pixel_to_norm
-from toco.models.gateway import DECISION1_INPUT_PRICE_PER_MILLION, DecisionClient
+from toco.models.gateway import DECISION_INPUT_PRICE_PER_MILLION, DecisionClient
 from toco.storage.media import MediaStore
-from toco.tools.locate import _parse_choice, _parse_noul, img_part, overview_with_roi, resolution_scale
+from toco.tools.locate import (
+    _parse_noul,
+    img_part,
+    overview_with_roi,
+    resolution_scale,
+)
 from toco.tools.recorder import RunRecorder
-
-
-def _crop_and_upscale(image: Image.Image, box_norm: list[float], *, min_long_edge: int = 840) -> Image.Image:
-    box_px = norm_box_to_pixel(box_norm, image.size)
-    crop = image.crop(tuple(box_px))
-    longest = max(crop.size)
-    if longest < min_long_edge:
-        scale = float(min_long_edge) / float(max(1, longest))
-        crop = crop.resize(
-            (max(1, round(crop.size[0] * scale)), max(1, round(crop.size[1] * scale))),
-            Image.Resampling.LANCZOS,
-        )
-    return crop
 
 
 def draw_crosshair_marker(
@@ -95,96 +84,6 @@ def _render_highres_marked_crop(
     return draw_crosshair_marker(crop, (local_x, local_y), radius=20)
 
 
-def ask_decision(
-    client: DecisionClient,
-    image: Image.Image,
-    *,
-    question: str,
-    choices: dict[str, str] | None = None,
-    watch_box_norm: list[float] | None = None,
-    threshold: float = 0.65,
-    resolution: str = "high",
-    model: str = "gemini-decision-1",
-    recorder: RunRecorder | None = None,
-) -> dict[str, Any]:
-    """Run a single structured Decision-1 visual judgment (yes/no `noul` or multi-way `choice`)."""
-    if watch_box_norm is not None:
-        box_px = norm_box_to_pixel(watch_box_norm, image.size)
-        crop = _crop_and_upscale(image, watch_box_norm, min_long_edge=840)
-        ov = overview_with_roi(image, box_px)
-        input_blocks: list[dict[str, Any]] = [
-            {"type": "text", "text": "【图1（全屏参考）】亮红框标出重点观察区域："},
-            img_part(ov, "low"),
-            {"type": "text", "text": "【图2（红框区域高清放大）】请严格观察图2细节作出判断："},
-            img_part(crop, "high"),
-        ]
-    else:
-        input_blocks = [img_part(image, resolution)]
-
-    if choices:
-        q_spec: dict[str, Any] = {
-            "answer": {
-                "type": "choice",
-                "instructions": question,
-                "criteria": {str(k): str(v) for k, v in choices.items()},
-            }
-        }
-    else:
-        q_spec = {
-            "answer": {
-                "type": "noul",
-                "instructions": question,
-            }
-        }
-
-    res = client.create_decision({"model": model, "input": input_blocks, "questions": q_spec})
-    api_ok = bool(res.get("api_ok"))
-    in_tok = int((res.get("response") or {}).get("usage", {}).get("total_input_tokens", 0)) if api_ok else 0
-    lat = float(res.get("latency_ms", 0.0))
-    cost = in_tok * DECISION1_INPUT_PRICE_PER_MILLION / 1_000_000.0
-
-    if recorder is not None:
-        recorder.record_model_call(
-            model=model,
-            endpoint="/v1beta/decisions",
-            input_tokens=in_tok,
-            output_tokens=0,
-            latency_ms=lat,
-            cost_usd=cost,
-            api_ok=api_ok,
-            http_status=res.get("http_status"),
-        )
-
-    ans = (res.get("response") or {}).get("answers", {}) if api_ok else {}
-    if choices:
-        picked, conf = _parse_choice(ans, "answer", set(choices.keys()))
-        probs = ((ans.get("answer") or {}).get("probabilities")) or {}
-        return {
-            "api_ok": api_ok,
-            "mode": "choice",
-            "choice": picked,
-            "confidence": round(float(conf), 4) if conf is not None else None,
-            "probabilities": {str(k): round(float(v), 4) for k, v in probs.items()},
-            "input_tokens": in_tok,
-            "latency_ms": round(lat, 2),
-            "cost_usd": round(cost, 6),
-        }
-
-    score, conf = _parse_noul(ans, "answer")
-    passed = bool(score is not None and score >= float(threshold))
-    return {
-        "api_ok": api_ok,
-        "mode": "noul",
-        "yes": passed,
-        "score": round(float(score), 4) if score is not None else None,
-        "confidence": round(float(conf), 4) if conf is not None else None,
-        "threshold": float(threshold),
-        "input_tokens": in_tok,
-        "latency_ms": round(lat, 2),
-        "cost_usd": round(cost, 6),
-    }
-
-
 def verify_marked_target(
     client: DecisionClient,
     image: Image.Image,
@@ -194,7 +93,7 @@ def verify_marked_target(
     media: MediaStore | None = None,
     recorder: RunRecorder | None = None,
     threshold: float = 0.65,
-    model: str = "gemini-decision-1",
+    model: str = "gemini-decision-2",
 ) -> dict[str, Any]:
     """Draw a crisp resolution-adaptive hollow crosshair at `point_px` and verify it lands on `target_desc`.
 
@@ -242,7 +141,7 @@ def verify_marked_target(
         api_ok = bool(res.get("api_ok"))
         in_tok = int((res.get("response") or {}).get("usage", {}).get("total_input_tokens", 0)) if api_ok else 0
         lat = float(res.get("latency_ms", 0.0))
-        cost = in_tok * DECISION1_INPUT_PRICE_PER_MILLION / 1_000_000.0
+        cost = in_tok * DECISION_INPUT_PRICE_PER_MILLION / 1_000_000.0
         if recorder is not None:
             recorder.record_model_call(
                 model=model,

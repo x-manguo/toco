@@ -187,7 +187,7 @@ def test_mcp_exposes_coord_frame_and_hide_keyboard(tmp_path: Path):
 
     async def _run() -> None:
         tools = {t.name: t for t in await server.list_tools()}
-        for name in ("tap", "long_press", "type_text", "locate", "touch_down", "touch_move"):
+        for name in ("tap", "long_press", "type_text", "touch_down", "touch_move"):
             schema = getattr(tools[name], "input_schema", None) or getattr(tools[name], "inputSchema", {})
             props = schema.get("properties", {})
             assert "coord_frame" in props, f"{name} missing coord_frame in MCP schema"
@@ -375,15 +375,21 @@ def test_double_tap_and_60s_touch_ttl_runtime_and_mcp(tmp_path: Path):
 
         async def _check_mcp() -> None:
             tools = {t.name: t for t in await server.list_tools()}
-            assert "double_tap" in tools
-            dt_schema = getattr(tools["double_tap"], "input_schema", None) or getattr(tools["double_tap"], "inputSchema", {})
-            assert "coord_frame" in dt_schema.get("properties", {})
+            assert "double_tap" not in tools
+            assert "tap" in tools
+            tap_schema = getattr(tools["tap"], "input_schema", None) or getattr(tools["tap"], "inputSchema", {})
+            assert "coord_frame" in tap_schema.get("properties", {})
+            assert "count" in tap_schema.get("properties", {})
             td_schema = getattr(tools["touch_down"], "input_schema", None) or getattr(tools["touch_down"], "inputSchema", {})
             assert td_schema["properties"]["ttl_ms"]["default"] == 60000
 
-            res = await server.call_tool("double_tap", {"x": 500, "y": 500, "interval_ms": 20, "wait_after_s": 0.0})
+            res = await server.call_tool(
+                "tap",
+                {"x": 500, "y": 500, "count": 2, "interval_ms": 20, "wait_after_s": 0.0},
+            )
             env = json.loads(res.content[0].text)
-            assert env["ok"] is True and env["tool"] == "double_tap"
+            assert env["ok"] is True and env["tool"] == "tap"
+            assert env["data"]["count"] == 2
             assert len(driver.taps) == 4
 
         asyncio.run(_check_mcp())

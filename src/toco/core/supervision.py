@@ -297,8 +297,10 @@ class SubtaskState:
     total_steps: int = 0
     unchanged_streak: int = 0
     type_unchanged_streak: int = 0
+    consecutive_errors: int = 0
     handoff_count: int = 0
     short_escalation_streak: int = 0
+    supervisor_token: str = ""
     last_trigger: str = ""
     last_collage_id: str | None = None
     last_collage_layout: str = ""
@@ -324,8 +326,10 @@ class SubtaskState:
             "total_steps": self.total_steps,
             "unchanged_streak": self.unchanged_streak,
             "type_unchanged_streak": self.type_unchanged_streak,
+            "consecutive_errors": self.consecutive_errors,
             "handoff_count": self.handoff_count,
             "short_escalation_streak": self.short_escalation_streak,
+            "supervisor_token": self.supervisor_token,
             "last_trigger": self.last_trigger,
             "last_collage_id": self.last_collage_id,
             "last_collage_layout": self.last_collage_layout,
@@ -355,8 +359,10 @@ class SubtaskState:
             total_steps=int(data.get("total_steps", 0)),
             unchanged_streak=int(data.get("unchanged_streak", 0)),
             type_unchanged_streak=int(data.get("type_unchanged_streak", 0)),
+            consecutive_errors=int(data.get("consecutive_errors", 0)),
             handoff_count=int(data.get("handoff_count", 0)),
             short_escalation_streak=int(data.get("short_escalation_streak", 0)),
+            supervisor_token=str(data.get("supervisor_token", "")),
             last_trigger=str(data.get("last_trigger", "")),
             last_collage_id=data.get("last_collage_id"),
             last_collage_layout=str(data.get("last_collage_layout", "")),
@@ -446,7 +452,7 @@ def detect_scroll_anomaly(
     if all(r.tool in ("swipe", "wait") for r in recent[-4:]):
         dirs: list[tuple[int, str]] = []
         for r in recent:
-            if r.tool in ("type_text", "tap", "double_tap", "long_press"):
+            if r.tool in ("type_text", "tap", "long_press"):
                 dirs.clear()
                 continue
             vd = _swipe_vertical_dir(r)
@@ -465,13 +471,14 @@ def detect_page_loop(
     repeat_threshold: int = 3,
     hamming_tol: int = 2,
     leave_tol: int = 8,
+    since_step: int = 0,
 ) -> str | None:
     """Detect genuine visual page loops (leaving a page and returning 3+ times, A->B->A->B, or 2-6 step cycles).
 
     Excludes `type_text` steps so sequentially filling form fields on the same screen never
     triggers false-positive page-loop escalations (broken `type_text` is caught by R3).
     """
-    worker_recs = [r for r in records if r.actor == "L2" and r.dhash]
+    worker_recs = [r for r in records if r.actor == "L2" and r.step > since_step and r.dhash]
     if len(worker_recs) < 4:
         return None
     recent = worker_recs[-max(4, window) :]
@@ -737,7 +744,9 @@ def format_step_ledger(state: SubtaskState, *, max_lines: int = 30) -> str:
     recs = state.records[-max_lines:] if len(state.records) > max_lines else state.records
     lines: list[str] = []
     if len(state.records) > len(recs):
-        lines.append(f"... ({len(state.records) - len(recs)} earlier steps omitted; use inspect_run / inspect_worker_step) ...")
+        lines.append(
+            f"... ({len(state.records) - len(recs)} earlier steps omitted; use inspect_run / subtask_control(action='inspect_step')) ..."
+        )
     for r in recs:
         pct = f"d={r.changed_ratio * 100.0:4.1f}%"
         ro = f" | ro=[{', '.join(r.readonly_notes[:3])}]" if r.readonly_notes else ""
@@ -762,11 +771,131 @@ class SubtaskSupervisor:
         media: MediaStore,
         store: Any | None = None,
         scope_key: str = "active",
+        decision_client: Any | None = None,
+        decision_model: str = "gemini-decision-2",
+        recorder: Any | None = None,
     ):
         self.media = media
         self.store = store
         self.scope_key = scope_key
+        self.decision_client = decision_client
+        self.decision_model = decision_model
+        self.recorder = recorder
         self._mem_state = SubtaskState()
+
+    def _confirm_same_state(
+        self,
+        img_a: Image.Image | None,
+        img_b: Image.Image | None,
+        *,
+        reason: str = "step_change",
+    ) -> bool | None:
+        """Ask Decision-2 to double-check a suspected local unchanged/loop alarm (only called on rare triggers).
+
+        Returns `True` if both screenshots truly represent the same unchanged page state,
+        `False` if they show a genuine transition/different page (false-alarm override),
+        or `None` if Decision-2 is unavailable/unresponsive (keep local decision).
+        """
+        if self.decision_client is None or img_a is None or img_b is None:
+            return None
+        try:
+            import time as _time
+            from toco.models.gateway import DECISION_INPUT_PRICE_PER_MILLION
+            from toco.tools.locate import _parse_noul, img_part
+
+            prompt = (
+                "图1和图2是同一部手机前后拍到的两张截图。"
+                "请仔细对比两张图的内容，判断：这两张图展示的是不是完全相同的页面状态"
+                "（没有任何页面跳转、Tab切换、弹窗出现/消失、列表滚动、开关切换或输入文字变化）？"
+                if reason == "step_change"
+                else "图1和图2是同一部手机在不同步骤拍到的两张截图。"
+                "请仔细对比两张图的内容，判断：这两张图展示的是不是同一个页面（而非不同页面/不同Tab的相似空白或登录页）？"
+            )
+            t0 = _time.perf_counter()
+            res = self.decision_client.create_decision(
+                {
+                    "model": self.decision_model,
+                    "input": [
+                        {"type": "text", "text": "图1（较早画面）："},
+                        img_part(img_a.convert("RGB"), "low"),
+                        {"type": "text", "text": "图2（较新画面）："},
+                        img_part(img_b.convert("RGB"), "low"),
+                    ],
+                    "questions": {
+                        "same_state": {
+                            "type": "noul",
+                            "instructions": prompt,
+                        }
+                    },
+                }
+            )
+            wall_ms = (_time.perf_counter() - t0) * 1000.0
+            api_ok = bool(res.get("api_ok"))
+            if self.recorder is not None:
+                in_tok = int((res.get("response") or {}).get("usage", {}).get("total_input_tokens", 0)) if api_ok else 0
+                cost = in_tok * DECISION_INPUT_PRICE_PER_MILLION / 1_000_000.0
+                self.recorder.record_model_call(
+                    model=self.decision_model,
+                    endpoint="/v1beta/decisions",
+                    input_tokens=in_tok,
+                    output_tokens=0,
+                    latency_ms=float(res.get("latency_ms", wall_ms)),
+                    cost_usd=cost,
+                    api_ok=api_ok,
+                    http_status=res.get("http_status"),
+                )
+            if not api_ok:
+                return None
+            ans = (res.get("response") or {}).get("answers") or {}
+            score, _ = _parse_noul(ans, "same_state")
+            if score is None:
+                return None
+            return bool(float(score) >= 0.50)
+        except Exception:
+            return None
+
+    def _find_loop_reference_image(self, records: list[StepRecord], trigger: str) -> Image.Image | None:
+        """Locate the SAME-PHASE earlier step screenshot that `detect_page_loop` matched against the latest step."""
+        if len(records) < 2:
+            return None
+        latest = records[-1]
+        latest_step = latest.step
+        by_step = {r.step: r for r in records[:-1]}
+        worker_recs = [r for r in records if r.actor == "L2" and r.dhash]
+
+        preferred_steps: list[int] = []
+        trig_u = (trigger or "").upper()
+        if trig_u.startswith("PAGE_OSCILLATION"):
+            # Format: PAGE_OSCILLATION(S{a1}->S{b1}->S{a2}->S{b2}); b2 (latest) matches same-phase b1 (index 1, i.e. -3)
+            seq = [int(m) for m in re.findall(r"S(\d+)", trigger)]
+            if len(seq) >= 4 and seq[1] in by_step:
+                preferred_steps.append(seq[1])
+            elif len(worker_recs) >= 3:
+                preferred_steps.append(worker_recs[-3].step)
+        elif trig_u.startswith("MULTI_STEP_CYCLE"):
+            # Format: MULTI_STEP_CYCLE(period=p, steps=start..end); latest matches same-phase worker_recs[-1 - p]
+            mp = re.search(r"period=(\d+)", trigger)
+            if mp:
+                period = int(mp.group(1))
+                if len(worker_recs) > period:
+                    preferred_steps.append(worker_recs[-1 - period].step)
+        elif trig_u.startswith("PAGE_LOOP"):
+            # Format: PAGE_LOOP(steps=[s1, s2, ..., s_latest]); pick earlier step with minimum dHash Hamming distance
+            cands = [int(m) for m in re.findall(r"\d+", trigger) if int(m) in by_step and int(m) != latest_step]
+            if cands and latest.dhash:
+                cands.sort(key=lambda s: (dhash_hamming(by_step[s].dhash, latest.dhash) if by_step[s].dhash else 99, -s))
+            preferred_steps.extend(cands)
+
+        # Fallback: any other mentioned step except the immediate opposite-phase neighbor when oscillation/cycle
+        fallback_steps = [int(m) for m in re.findall(r"\d+", trigger) if int(m) in by_step and int(m) != latest_step]
+        for s in preferred_steps + list(reversed(fallback_steps)):
+            mid = by_step[s].after_media_id
+            if mid:
+                try:
+                    return self.media.load_image(mid)
+                except Exception:
+                    continue
+        return None
 
     def load_state(self) -> SubtaskState:
         if self.store is not None:
@@ -783,6 +912,23 @@ class SubtaskSupervisor:
     def is_active(self) -> bool:
         return self.load_state().status != "idle"
 
+    def _atomic_update(self, fn: Any) -> SubtaskState:
+        """Atomically read-modify-write SubtaskState across processes via SQLite BEGIN IMMEDIATE."""
+        if self.store is not None and hasattr(self.store, "update_subtask_state"):
+            def _wrapped(raw: dict[str, Any] | None) -> dict[str, Any]:
+                st = SubtaskState.from_dict(raw)
+                res = fn(st)
+                final_st = res if isinstance(res, SubtaskState) else st
+                return final_st.to_dict()
+
+            updated_raw = self.store.update_subtask_state(_wrapped, scope_key=self.scope_key)
+            return SubtaskState.from_dict(updated_raw)
+        st = self.load_state()
+        res = fn(st)
+        final_st = res if isinstance(res, SubtaskState) else st
+        self.save_state(final_st)
+        return final_st
+
     def start(
         self,
         *,
@@ -792,20 +938,31 @@ class SubtaskSupervisor:
         loop_window: int = 12,
         loop_repeat: int = 3,
         max_handoffs: int = 3,
+        supervisor_token: str | None = None,
     ) -> dict[str, Any]:
-        st = SubtaskState(
-            subtask_id=f"st_{uuid.uuid4().hex[:8]}",
-            goal=goal.strip(),
-            status="worker_active",
-            checkpoint_every=max(0, int(checkpoint_every)),
-            unchanged_limit=max(1, int(unchanged_limit)),
-            loop_window=max(4, int(loop_window)),
-            loop_repeat=max(2, int(loop_repeat)),
-            max_handoffs=max(1, int(max_handoffs)),
-        )
-        self.save_state(st)
+        def _do_start(cur: SubtaskState) -> SubtaskState:
+            if cur.status != "idle" and cur.supervisor_token:
+                if not (supervisor_token and str(supervisor_token).strip() == cur.supervisor_token):
+                    raise PermissionError(
+                        f"A subtask ({cur.subtask_id}, status={cur.status}) is already active; "
+                        "starting/replacing an active subtask requires the current `supervisor_token`."
+                    )
+            return SubtaskState(
+                subtask_id=f"st_{uuid.uuid4().hex[:8]}",
+                goal=goal.strip(),
+                status="worker_active",
+                checkpoint_every=max(0, int(checkpoint_every)),
+                unchanged_limit=max(1, int(unchanged_limit)),
+                loop_window=max(4, int(loop_window)),
+                loop_repeat=max(2, int(loop_repeat)),
+                max_handoffs=max(1, int(max_handoffs)),
+                supervisor_token=f"sup_{uuid.uuid4().hex[:8]}",
+            )
+
+        st = self._atomic_update(_do_start)
         return {
             "subtask_id": st.subtask_id,
+            "supervisor_token": st.supervisor_token,
             "status": st.status,
             "checkpoint_every": st.checkpoint_every,
             "unchanged_limit": st.unchanged_limit,
@@ -814,12 +971,87 @@ class SubtaskSupervisor:
             "max_handoffs": st.max_handoffs,
         }
 
+    def verify_token(self, token: str | None) -> bool:
+        """Verify L3 caller identity against active subtask's `supervisor_token`."""
+        st = self.load_state()
+        if not st.supervisor_token:
+            return True
+        return bool(token and str(token).strip() == st.supervisor_token)
+
+    def record_error(
+        self,
+        *,
+        tool: str,
+        reason: str,
+        detail: str = "",
+        max_consecutive_errors: int = 3,
+    ) -> dict[str, Any]:
+        """Track consecutive failed worker tool calls; lock & escalate after `max_consecutive_errors`."""
+        outcome: dict[str, Any] = {}
+
+        def _do_err(st: SubtaskState) -> SubtaskState:
+            if st.status != "worker_active":
+                outcome.update({"active": st.status != "idle", "triggered": False, "status": st.status})
+                return st
+            st.consecutive_errors += 1
+            if st.consecutive_errors >= max(1, int(max_consecutive_errors)):
+                trig = f"CONSECUTIVE_ERRORS({st.consecutive_errors}, last={tool}:{str(reason)[:30]})"
+                st.status = "escalated_locked"
+                st.last_trigger = trig
+                collage_id, selected_steps, layout_str, tiles_manifest = render_diagnostic_collage(
+                    self.media,
+                    st.records,
+                    trigger=trig,
+                    since_step=st.last_reviewed_step,
+                    latest_media_id=st.last_latest_media_id,
+                    max_frames=9,
+                    include_current=True,
+                    draw_labels=False,
+                )
+                st.last_collage_id = collage_id
+                st.last_collage_layout = layout_str
+                st.last_collage_tiles = tiles_manifest
+                pkt = self._build_packet(st, trigger=trig, locked=True, collage_steps=selected_steps)
+                if detail:
+                    pkt["last_error_detail"] = detail[:300]
+                outcome.update(
+                    {
+                        "active": True,
+                        "triggered": True,
+                        "kind": "escalate",
+                        "consecutive_errors": st.consecutive_errors,
+                        "packet": pkt,
+                    }
+                )
+                return st
+            outcome.update(
+                {
+                    "active": True,
+                    "triggered": False,
+                    "status": st.status,
+                    "consecutive_errors": st.consecutive_errors,
+                }
+            )
+            return st
+
+        self._atomic_update(_do_err)
+        return outcome
+
     def check_write_allowed(self) -> dict[str, Any] | None:
         """Return lock packet if worker mutating tools are currently hard-locked by Watchdog/Review."""
         st = self.load_state()
         if st.status in ("checkpoint_locked", "escalated_locked", "awaiting_review"):
             return self._build_packet(st, trigger=st.last_trigger or st.status.upper(), locked=True)
         return None
+
+    def reset_consecutive_errors(self) -> None:
+        """Reset consecutive error streak only when a complete tool call succeeds."""
+        def _do_reset(st: SubtaskState) -> SubtaskState:
+            if st.status != "idle" and st.consecutive_errors != 0:
+                st.consecutive_errors = 0
+            return st
+
+        self._atomic_update(_do_reset)
 
     def record_step(
         self,
@@ -828,8 +1060,8 @@ class SubtaskSupervisor:
         args_brief: str,
         intent: str = "",
         raw_thought: str = "",
-        before_img: Image.Image | None,
-        after_img: Image.Image | None,
+        before_img: Image.Image | None = None,
+        after_img: Image.Image | None = None,
         before_media_id: str | None = None,
         after_media_id: str | None = None,
         point_norm: list[float] | tuple[float, float] | None = None,
@@ -837,26 +1069,36 @@ class SubtaskSupervisor:
         end_norm: list[float] | tuple[float, float] | None = None,
         readonly_notes: list[str] | None = None,
         run_id: str = "",
+        reset_errors: bool = True,
     ) -> dict[str, Any]:
-        st = self.load_state()
-        if st.status == "idle":
+        # Pre-compute heavy visual/network checks BEFORE acquiring atomic SQLite write txn
+        st_snap = self.load_state()
+        if st_snap.status == "idle":
             return {"active": False, "status": "idle"}
+        snap_subtask_id = st_snap.subtask_id
 
-        actor: Literal["L2", "L3"] = "L3" if st.status == "supervisor_takeover" else "L2"
-        st.total_steps += 1
-        step_no = st.total_steps
-
-        # Masked visual delta (immune to status-bar clock tick)
+        # Masked visual delta (immune to status-bar clock tick); Decision double-checks rare unchanged flags
         delta: dict[str, Any]
         if before_img is not None and after_img is not None:
             delta = compute_masked_screen_change(before_img, after_img)
         else:
             delta = {"screen_changed": True, "changed_ratio": 0.0, "mean_pixel_delta": 0.0}
         changed = bool(delta["screen_changed"])
+        if (
+            not changed
+            and st_snap.status == "worker_active"
+            and tool != "wait"
+            and before_img is not None
+            and after_img is not None
+        ):
+            d2_same = self._confirm_same_state(before_img, after_img, reason="step_change")
+            if d2_same is False:
+                changed = True
         changed_ratio = float(delta["changed_ratio"])
         dhash = compute_masked_dhash(after_img) if after_img is not None else ""
 
-        # Save annotated marked image on before_img for 1-glance diagnostic collages
+        # Check suspected page loop outside SQLite write lock so Decision confirmation never blocks DB
+        provisional_step = st_snap.total_steps + 1
         marked_id: str | None = None
         if before_img is not None and (point_norm is not None or (start_norm is not None and end_norm is not None)):
             try:
@@ -867,130 +1109,179 @@ class SubtaskSupervisor:
                     start_norm=start_norm,
                     end_norm=end_norm,
                 )
-                marked_id, _, _ = self.media.save_image(marked, tag=f"mk_s{step_no:02d}")
+                marked_id, _, _ = self.media.save_image(marked, tag=f"mk_s{provisional_step:02d}")
             except Exception:
                 marked_id = None
 
         clean_intent = (intent or "").strip() or compress_thought(raw_thought, max_chars=110)
-        rec = StepRecord(
-            step=step_no,
-            actor=actor,
-            tool=tool,
-            args_brief=args_brief[:90],
-            intent=clean_intent[:120],
-            raw_thought=(raw_thought or "")[:2400],
-            screen_changed=changed,
-            changed_ratio=changed_ratio,
-            dhash=dhash,
-            before_media_id=before_media_id,
-            after_media_id=after_media_id,
-            marked_media_id=marked_id,
-            point_norm=[round(float(v), 1) for v in point_norm] if point_norm is not None else None,
-            start_norm=[round(float(v), 1) for v in start_norm] if start_norm is not None else None,
-            end_norm=[round(float(v), 1) for v in end_norm] if end_norm is not None else None,
-            readonly_notes=list(readonly_notes or []),
-            run_id=run_id,
-        )
-        st.records.append(rec)
-        if after_media_id:
-            st.last_latest_media_id = after_media_id
 
-        # Only enforce Watchdog during WORKER_ACTIVE (L3 takeover runs freely without Watchdog locks)
-        trigger: str | None = None
-        if st.status == "worker_active":
-            st.steps_since_checkpoint += 1
-            if tool == "wait":
-                # Wait doesn't reset or trigger non-wait streak, just advances checkpoint counter
-                pass
-            else:
-                if changed:
-                    st.unchanged_streak = 0
-                else:
-                    st.unchanged_streak += 1
+        loop_confirmed_hit: str | None = None
+        if st_snap.status == "worker_active":
+            probe_rec = StepRecord(
+                step=provisional_step,
+                actor="L2",
+                tool=tool,
+                args_brief=args_brief[:90],
+                intent=clean_intent[:120],
+                screen_changed=changed,
+                changed_ratio=changed_ratio,
+                dhash=dhash,
+                before_media_id=before_media_id,
+                after_media_id=after_media_id,
+                marked_media_id=marked_id,
+                point_norm=[round(float(v), 1) for v in point_norm] if point_norm is not None else None,
+                start_norm=[round(float(v), 1) for v in start_norm] if start_norm is not None else None,
+                end_norm=[round(float(v), 1) for v in end_norm] if end_norm is not None else None,
+                readonly_notes=list(readonly_notes or []),
+                run_id=run_id,
+            )
+            probe_records = [*st_snap.records, probe_rec]
+            loop_hit = detect_page_loop(
+                probe_records,
+                window=st_snap.loop_window,
+                repeat_threshold=st_snap.loop_repeat,
+                since_step=st_snap.last_reviewed_step,
+            )
+            if loop_hit and after_img is not None:
+                ref_img = self._find_loop_reference_image(probe_records, loop_hit)
+                if ref_img is not None:
+                    d2_same_page = self._confirm_same_state(ref_img, after_img, reason="page_loop")
+                    if d2_same_page is False:
+                        loop_hit = None
+            loop_confirmed_hit = loop_hit
 
-            if tool == "type_text":
-                if not changed and changed_ratio < 0.002:
-                    st.type_unchanged_streak += 1
-                else:
+        result_payload: dict[str, Any] = {}
+
+        def _commit_step(st: SubtaskState) -> SubtaskState:
+            # Preserve concurrent L3 finish/reset if subtask closed or replaced while confirming
+            if st.status == "idle" or (snap_subtask_id and st.subtask_id != snap_subtask_id):
+                result_payload.update({"active": st.status != "idle", "triggered": False, "status": st.status})
+                return st
+
+            actor: Literal["L2", "L3"] = "L3" if st.status == "supervisor_takeover" else "L2"
+            st.total_steps += 1
+            if reset_errors:
+                st.consecutive_errors = 0
+            step_no = st.total_steps
+
+            rec = StepRecord(
+                step=step_no,
+                actor=actor,
+                tool=tool,
+                args_brief=args_brief[:90],
+                intent=clean_intent[:120],
+                raw_thought=(raw_thought or "")[:2400],
+                screen_changed=changed,
+                changed_ratio=changed_ratio,
+                dhash=dhash,
+                before_media_id=before_media_id,
+                after_media_id=after_media_id,
+                marked_media_id=marked_id,
+                point_norm=[round(float(v), 1) for v in point_norm] if point_norm is not None else None,
+                start_norm=[round(float(v), 1) for v in start_norm] if start_norm is not None else None,
+                end_norm=[round(float(v), 1) for v in end_norm] if end_norm is not None else None,
+                readonly_notes=list(readonly_notes or []),
+                run_id=run_id,
+            )
+            st.records.append(rec)
+            if after_media_id:
+                st.last_latest_media_id = after_media_id
+
+            # Only enforce Watchdog during WORKER_ACTIVE (L3 takeover runs freely without Watchdog locks)
+            trigger: str | None = None
+            if st.status == "worker_active":
+                st.steps_since_checkpoint += 1
+                if tool != "wait":
+                    if changed:
+                        st.unchanged_streak = 0
+                    else:
+                        st.unchanged_streak += 1
+
+                if tool == "type_text":
+                    if not changed and changed_ratio < 0.002:
+                        st.type_unchanged_streak += 1
+                    else:
+                        st.type_unchanged_streak = 0
+                elif changed:
                     st.type_unchanged_streak = 0
-            elif changed:
-                st.type_unchanged_streak = 0
 
-            # Evaluate 0-token Watchdog rules in priority order
-            if st.type_unchanged_streak >= 2:
-                trigger = f"TYPE_TEXT_NO_EFFECT({st.type_unchanged_streak})"
-                rec.anomaly = trigger
-                st.status = "escalated_locked"
-            elif st.unchanged_streak >= st.unchanged_limit:
-                trigger = f"UNCHANGED_STREAK({st.unchanged_streak})"
-                rec.anomaly = trigger
-                st.status = "escalated_locked"
-            else:
-                loop_hit = detect_page_loop(
-                    st.records,
-                    window=st.loop_window,
-                    repeat_threshold=st.loop_repeat,
-                )
-                if not loop_hit:
-                    loop_hit = detect_scroll_anomaly(
-                        st.records,
-                        since_step=st.last_reviewed_step,
-                    )
-                if loop_hit:
-                    trigger = loop_hit
+                if st.type_unchanged_streak >= 2:
+                    trigger = f"TYPE_TEXT_NO_EFFECT({st.type_unchanged_streak})"
                     rec.anomaly = trigger
                     st.status = "escalated_locked"
-                elif st.checkpoint_every > 0 and st.steps_since_checkpoint >= st.checkpoint_every:
-                    trigger = f"CHECKPOINT({st.steps_since_checkpoint}/{st.checkpoint_every})"
-                    st.status = "checkpoint_locked"
+                elif st.unchanged_streak >= st.unchanged_limit:
+                    trigger = f"UNCHANGED_STREAK({st.unchanged_streak})"
+                    rec.anomaly = trigger
+                    st.status = "escalated_locked"
+                else:
+                    loop_hit_final = loop_confirmed_hit
+                    if not loop_hit_final:
+                        loop_hit_final = detect_scroll_anomaly(
+                            st.records,
+                            since_step=st.last_reviewed_step,
+                        )
+                    if loop_hit_final:
+                        trigger = loop_hit_final
+                        rec.anomaly = trigger
+                        st.status = "escalated_locked"
+                    elif st.checkpoint_every > 0 and st.steps_since_checkpoint >= st.checkpoint_every:
+                        trigger = f"CHECKPOINT({st.steps_since_checkpoint}/{st.checkpoint_every})"
+                        st.status = "checkpoint_locked"
 
-            if trigger:
-                st.last_trigger = trigger
-                if st.status == "escalated_locked":
-                    if st.steps_since_checkpoint <= 5 and st.handoff_count > 0:
-                        st.short_escalation_streak += 1
-                    else:
-                        st.short_escalation_streak = 0
-                collage_id, selected_steps, layout_str, tiles_manifest = render_diagnostic_collage(
-                    self.media,
-                    st.records,
-                    trigger=trigger,
-                    since_step=st.last_reviewed_step,
-                    latest_media_id=st.last_latest_media_id,
-                    max_frames=9,
-                    include_current=True,
-                    draw_labels=False,
-                )
-                st.last_collage_id = collage_id
-                st.last_collage_layout = layout_str
-                st.last_collage_tiles = tiles_manifest
-                self.save_state(st)
-                pkt = self._build_packet(st, trigger=trigger, locked=True, collage_steps=selected_steps)
-                return {
+                if trigger:
+                    st.last_trigger = trigger
+                    if st.status == "escalated_locked":
+                        if st.steps_since_checkpoint <= 5 and st.handoff_count > 0:
+                            st.short_escalation_streak += 1
+                        else:
+                            st.short_escalation_streak = 0
+                    collage_id, selected_steps, layout_str, tiles_manifest = render_diagnostic_collage(
+                        self.media,
+                        st.records,
+                        trigger=trigger,
+                        since_step=st.last_reviewed_step,
+                        latest_media_id=st.last_latest_media_id,
+                        max_frames=9,
+                        include_current=True,
+                        draw_labels=False,
+                    )
+                    st.last_collage_id = collage_id
+                    st.last_collage_layout = layout_str
+                    st.last_collage_tiles = tiles_manifest
+                    pkt = self._build_packet(st, trigger=trigger, locked=True, collage_steps=selected_steps)
+                    result_payload.update(
+                        {
+                            "active": True,
+                            "triggered": True,
+                            "kind": "checkpoint" if st.status == "checkpoint_locked" else "escalate",
+                            "screen_changed": changed,
+                            "changed_ratio": changed_ratio,
+                            "packet": pkt,
+                        }
+                    )
+                    return st
+
+            remaining = (
+                max(0, st.checkpoint_every - st.steps_since_checkpoint)
+                if (st.status == "worker_active" and st.checkpoint_every > 0)
+                else None
+            )
+            result_payload.update(
+                {
                     "active": True,
-                    "triggered": True,
-                    "kind": "checkpoint" if st.status == "checkpoint_locked" else "escalate",
+                    "triggered": False,
+                    "status": st.status,
+                    "step": step_no,
+                    "steps_until_checkpoint": remaining,
                     "screen_changed": changed,
                     "changed_ratio": changed_ratio,
-                    "packet": pkt,
+                    "unchanged_streak": st.unchanged_streak,
                 }
+            )
+            return st
 
-        self.save_state(st)
-        remaining = (
-            max(0, st.checkpoint_every - st.steps_since_checkpoint)
-            if (st.status == "worker_active" and st.checkpoint_every > 0)
-            else None
-        )
-        return {
-            "active": True,
-            "triggered": False,
-            "status": st.status,
-            "step": step_no,
-            "steps_until_checkpoint": remaining,
-            "screen_changed": changed,
-            "changed_ratio": changed_ratio,
-            "unchanged_streak": st.unchanged_streak,
-        }
+        self._atomic_update(_commit_step)
+        return result_payload
 
     def report(
         self,
@@ -1000,39 +1291,57 @@ class SubtaskSupervisor:
         latest_media_id: str | None = None,
     ) -> dict[str, Any]:
         """Worker requests L3 review before final task completion."""
-        st = self.load_state()
-        st.status = "awaiting_review"
-        st.last_trigger = "PRE_FINISH_REVIEW"
-        st.candidate_summary = (summary or "").strip()
-        st.candidate_answer = answer
-        if latest_media_id:
-            st.last_latest_media_id = latest_media_id
-        collage_id, selected_steps, layout_str, tiles_manifest = render_diagnostic_collage(
-            self.media,
-            st.records,
-            trigger="PRE_FINISH_REVIEW",
-            since_step=st.last_reviewed_step,
-            latest_media_id=st.last_latest_media_id,
-            max_frames=9,
-            include_current=True,
-            draw_labels=False,
-        )
-        st.last_collage_id = collage_id
-        st.last_collage_layout = layout_str
-        st.last_collage_tiles = tiles_manifest
-        self.save_state(st)
-        return self._build_packet(st, trigger="PRE_FINISH_REVIEW", locked=True, collage_steps=selected_steps)
+        out: dict[str, Any] = {}
+
+        def _do_report(st: SubtaskState) -> SubtaskState:
+            if st.status == "idle":
+                raise ValueError("Cannot call `report` when no subtask is active (status='idle').")
+            prev_status = st.status
+            prev_trigger = (st.last_trigger or "").strip()
+            if prev_status in ("escalated_locked", "checkpoint_locked") and prev_trigger and not prev_trigger.startswith("PRE_FINISH_REVIEW"):
+                eff_trigger = f"PRE_FINISH_REVIEW (after {prev_trigger})"
+            else:
+                eff_trigger = "PRE_FINISH_REVIEW"
+            st.status = "awaiting_review"
+            st.last_trigger = eff_trigger
+            st.candidate_summary = (summary or "").strip()
+            st.candidate_answer = answer
+            if latest_media_id:
+                st.last_latest_media_id = latest_media_id
+            collage_id, selected_steps, layout_str, tiles_manifest = render_diagnostic_collage(
+                self.media,
+                st.records,
+                trigger=eff_trigger,
+                since_step=st.last_reviewed_step,
+                latest_media_id=st.last_latest_media_id,
+                max_frames=9,
+                include_current=True,
+                draw_labels=False,
+            )
+            st.last_collage_id = collage_id
+            st.last_collage_layout = layout_str
+            st.last_collage_tiles = tiles_manifest
+            out.update(self._build_packet(st, trigger=eff_trigger, locked=True, collage_steps=selected_steps))
+            return st
+
+        self._atomic_update(_do_report)
+        return out
 
     def takeover(self, *, reason: str = "") -> dict[str, Any]:
         """L3 unlocks the device in supervisor_takeover mode (Watchdog suspended for L3 steps)."""
-        st = self.load_state()
-        st.status = "supervisor_takeover"
-        st.last_reviewed_step = st.total_steps
-        st.unchanged_streak = 0
-        st.type_unchanged_streak = 0
-        if reason:
-            st.handover_note = reason.strip()
-        self.save_state(st)
+        def _do_takeover(st: SubtaskState) -> SubtaskState:
+            if st.status == "idle":
+                raise ValueError("Cannot call takeover when no subtask is active (status='idle').")
+            st.status = "supervisor_takeover"
+            st.last_reviewed_step = st.total_steps
+            st.unchanged_streak = 0
+            st.type_unchanged_streak = 0
+            st.consecutive_errors = 0
+            if reason:
+                st.handover_note = reason.strip()
+            return st
+
+        st = self._atomic_update(_do_takeover)
         return {
             "subtask_id": st.subtask_id,
             "status": st.status,
@@ -1048,18 +1357,23 @@ class SubtaskSupervisor:
         handover_note: str = "",
     ) -> dict[str, Any]:
         """L3 unlocks and hands control back to L2 worker for the next checkpoint window."""
-        st = self.load_state()
-        st.status = "worker_active"
-        st.handoff_count += 1
-        st.steps_since_checkpoint = 0
-        st.last_reviewed_step = st.total_steps
-        st.unchanged_streak = 0
-        st.type_unchanged_streak = 0
-        if checkpoint_every is not None:
-            st.checkpoint_every = max(0, int(checkpoint_every))
-        if handover_note:
-            st.handover_note = handover_note.strip()
-        self.save_state(st)
+        def _do_resume(st: SubtaskState) -> SubtaskState:
+            if st.status == "idle":
+                raise ValueError("Cannot call resume when no subtask is active (status='idle').")
+            st.status = "worker_active"
+            st.handoff_count += 1
+            st.steps_since_checkpoint = 0
+            st.last_reviewed_step = st.total_steps
+            st.unchanged_streak = 0
+            st.type_unchanged_streak = 0
+            st.consecutive_errors = 0
+            if checkpoint_every is not None:
+                st.checkpoint_every = max(0, int(checkpoint_every))
+            if handover_note:
+                st.handover_note = handover_note.strip()
+            return st
+
+        st = self._atomic_update(_do_resume)
         return {
             "subtask_id": st.subtask_id,
             "status": st.status,
@@ -1073,15 +1387,21 @@ class SubtaskSupervisor:
 
     def finish(self, *, summary: str = "") -> dict[str, Any]:
         """Close the active subtask and return to transparent IDLE mode."""
-        st = self.load_state()
-        out = {
-            "subtask_id": st.subtask_id,
-            "status": "idle",
-            "total_steps": st.total_steps,
-            "handoff_count": st.handoff_count,
-            "summary": summary.strip() or st.candidate_summary,
-        }
-        self.save_state(SubtaskState())
+        out: dict[str, Any] = {}
+
+        def _do_finish(st: SubtaskState) -> SubtaskState:
+            out.update(
+                {
+                    "subtask_id": st.subtask_id,
+                    "status": "idle",
+                    "total_steps": st.total_steps,
+                    "handoff_count": st.handoff_count,
+                    "summary": summary.strip() or st.candidate_summary,
+                }
+            )
+            return SubtaskState()
+
+        self._atomic_update(_do_finish)
         return out
 
     def get_step_detail(self, step_no: int) -> StepRecord | None:
@@ -1091,8 +1411,28 @@ class SubtaskSupervisor:
                 return r
         return None
 
-    def get_status(self) -> dict[str, Any]:
+    def get_status(self, *, ensure_collage: bool = False) -> dict[str, Any]:
         st = self.load_state()
+        if ensure_collage and st.records and not st.last_collage_id:
+            def _do_collage(cur: SubtaskState) -> SubtaskState:
+                if cur.records and not cur.last_collage_id:
+                    cid, _selected_steps, layout, tiles = render_diagnostic_collage(
+                        self.media,
+                        cur.records,
+                        trigger="STATUS",
+                        since_step=cur.last_reviewed_step,
+                        latest_media_id=cur.last_latest_media_id,
+                        max_frames=9,
+                        include_current=True,
+                        draw_labels=False,
+                    )
+                    if cid:
+                        cur.last_collage_id = cid
+                        cur.last_collage_layout = layout
+                        cur.last_collage_tiles = tiles
+                return cur
+
+            st = self._atomic_update(_do_collage)
         return {
             "subtask_id": st.subtask_id,
             "goal": st.goal,

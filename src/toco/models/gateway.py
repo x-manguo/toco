@@ -16,7 +16,8 @@ from typing import Any, Callable, Protocol
 from toco.core.types import ModelGatewayError
 
 GEMINI_HOST = "generativelanguage.googleapis.com"
-DECISION1_INPUT_PRICE_PER_MILLION = 0.10
+DECISION_INPUT_PRICE_PER_MILLION = 0.10
+DECISION1_INPUT_PRICE_PER_MILLION = DECISION_INPUT_PRICE_PER_MILLION
 
 
 def _digest(value: bytes | str) -> str:
@@ -29,7 +30,7 @@ class DecisionClient(Protocol):
 
     def create_decision(self, payload: dict[str, Any]) -> dict[str, Any]: ...
 
-    def health_probe(self) -> dict[str, Any]: ...
+    def health_probe(self, *, model: str = "gemini-decision-2") -> dict[str, Any]: ...
 
 
 class RateLimiter:
@@ -73,12 +74,14 @@ class GeminiDecisionsGateway:
         key_source: str = "unknown",
         max_rpm: int = 120,
         host: str = GEMINI_HOST,
-        timeout_s: float = 120.0,
+        timeout_s: float = 25.0,
+        idle_reset_s: float = 10.0,
     ):
         self._api_key = api_key
         self.key_source = key_source
         self.host = host
         self.timeout_s = float(timeout_s)
+        self.idle_reset_s = float(idle_reset_s)
         self.limiter = RateLimiter(max_rpm=max_rpm)
         self._local = threading.local()
 
@@ -88,9 +91,15 @@ class GeminiDecisionsGateway:
 
     def _conn(self) -> http.client.HTTPSConnection:
         conn = getattr(self._local, "connection", None)
+        last_used = float(getattr(self._local, "last_used_mono", 0.0) or 0.0)
+        if conn is not None and self.idle_reset_s > 0 and last_used > 0.0:
+            if (time.monotonic() - last_used) > self.idle_reset_s:
+                self._reset_conn()
+                conn = None
         if conn is None:
             conn = http.client.HTTPSConnection(self.host, timeout=self.timeout_s)
             self._local.connection = conn
+            self._local.last_used_mono = time.monotonic()
         return conn
 
     def _reset_conn(self) -> None:
@@ -101,6 +110,7 @@ class GeminiDecisionsGateway:
             except OSError:
                 pass
             self._local.connection = None
+        self._local.last_used_mono = 0.0
 
     def _request(
         self,
@@ -112,7 +122,7 @@ class GeminiDecisionsGateway:
     ) -> dict[str, Any]:
         if not self._api_key:
             raise ModelGatewayError(
-                "GEMINI_API_KEY is not configured. Set GEMINI_API_KEY in environment or toco/.env.local."
+                "GEMINI_API_KEY is not configured. Set GEMINI_API_KEY in environment or .env.local."
             )
 
         body = (
@@ -126,14 +136,19 @@ class GeminiDecisionsGateway:
         if body is not None:
             headers["Content-Type"] = "application/json"
 
+        quick_reconnected = False
+        skip_rate_limit = False
         for attempt in range(max_attempts):
-            self.limiter.acquire()
+            if not skip_rate_limit:
+                self.limiter.acquire()
+            skip_rate_limit = False
             started = time.perf_counter()
             conn = self._conn()
             try:
                 conn.request(method, path, body=body, headers=headers)
                 resp = conn.getresponse()
                 raw = resp.read()
+                self._local.last_used_mono = time.monotonic()
                 status = resp.status
                 try:
                     data = json.loads(raw)
@@ -168,13 +183,28 @@ class GeminiDecisionsGateway:
                 attempts.append(
                     {
                         "error_type": type(err).__name__,
+                        "error_detail": str(err)[:200],
                         "latency_ms": round((time.perf_counter() - started) * 1000.0, 2),
                     }
                 )
+                is_stale_conn = isinstance(
+                    err,
+                    (
+                        http.client.RemoteDisconnected,
+                        http.client.BadStatusLine,
+                        ConnectionResetError,
+                        BrokenPipeError,
+                    ),
+                )
+                if is_stale_conn and not quick_reconnected and attempt < max_attempts - 1:
+                    quick_reconnected = True
+                    skip_rate_limit = True
+                    self._reset_conn()
+                    continue
             self._reset_conn()
             if attempt < max_attempts - 1:
-                base = min(30.0, (2 ** attempt) * 1.5)
-                time.sleep(base + random.uniform(0.2, 1.2))
+                base = min(8.0, (2 ** attempt) * 1.0)
+                time.sleep(base + random.uniform(0.15, 0.65))
 
         return {
             "api_ok": False,
@@ -188,7 +218,7 @@ class GeminiDecisionsGateway:
     def create_decision(self, payload: dict[str, Any], *, max_attempts: int = 6) -> dict[str, Any]:
         return self._request("POST", "/v1beta/decisions", payload=payload, max_attempts=max_attempts)
 
-    def health_probe(self) -> dict[str, Any]:
+    def health_probe(self, *, model: str = "gemini-decision-2") -> dict[str, Any]:
         if not self.is_configured:
             return {
                 "ok": False,
@@ -197,7 +227,7 @@ class GeminiDecisionsGateway:
             }
         res = self.create_decision(
             {
-                "model": "gemini-decision-1",
+                "model": model,
                 "input": "Health check ping.",
                 "questions": {
                     "ok": {"type": "noul", "instructions": "Is this a health check ping?"}
@@ -206,6 +236,7 @@ class GeminiDecisionsGateway:
         )
         return {
             "ok": bool(res.get("api_ok")),
+            "model": model,
             "key_source": self.key_source,
             "http_status": res.get("http_status"),
             "latency_ms": res.get("latency_ms"),
@@ -219,11 +250,11 @@ def _seconds_until_next_minute(*, min_s: float = 10.0, max_s: float = 62.0) -> f
 
 
 class DecisionKeyPoolGateway:
-    """Thread-safe priority dual-key Decision-1 gateway (per-minute free -> paid spillover).
+    """Thread-safe priority dual-key Decision gateway (per-minute free -> paid spillover).
 
     Every minute, routes calls to `primary` (free tier) first with `max_attempts=1` so a
-    429/TPM cap never blocks on sleep retries. On HTTP 429 from `primary`, immediately sets a
-    cooldown until the next minute boundary and serves the same request on `fallback` (paid tier)
+    429/TPM cap never blocks on sleep retries. On HTTP 429 (or 401/403/5xx/network error) from
+    `primary`, immediately sets a cooldown and serves the same request on `fallback` (paid tier)
     with zero waiting. Once the cooldown expires, calls automatically resume trying `primary`.
     """
 
@@ -275,12 +306,13 @@ class DecisionKeyPoolGateway:
                 return out
 
             status = res.get("http_status")
-            if status in (429, 500, 502, 503, 504, None):
-                cool = (
-                    float(self._cooldown_s_fn())
-                    if status == 429
-                    else self._transient_cooldown_s
-                )
+            if status in (401, 403, 429, 500, 502, 503, 504, None):
+                if status in (401, 403):
+                    cool = max(300.0, float(self._cooldown_s_fn()))
+                elif status == 429:
+                    cool = float(self._cooldown_s_fn())
+                else:
+                    cool = self._transient_cooldown_s
                 now2 = self._clock()
                 with self._lock:
                     if status == 429:
@@ -326,11 +358,18 @@ class DecisionKeyPoolGateway:
             snap["cooldown_remaining_s"] = round(max(0.0, self._primary_cooldown_until - now), 2)
         return snap
 
-    def health_probe(self) -> dict[str, Any]:
-        p = self.primary.health_probe()
-        f = self.fallback.health_probe()
+    def health_probe(self, *, model: str = "gemini-decision-2") -> dict[str, Any]:
+        try:
+            p = self.primary.health_probe(model=model)
+        except TypeError:
+            p = self.primary.health_probe()
+        try:
+            f = self.fallback.health_probe(model=model)
+        except TypeError:
+            f = self.fallback.health_probe()
         return {
             "ok": bool(p.get("ok") or f.get("ok")),
+            "model": model,
             "primary": p,
             "fallback": f,
             "stats": self.stats(),

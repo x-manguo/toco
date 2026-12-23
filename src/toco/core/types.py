@@ -96,9 +96,9 @@ class A3Spec(BaseModel):
 
 
 class Locator(BaseModel):
-    """Unified control locator supporting visual A3, direct coord, and reserved M1+ strategies."""
+    """Unified control locator supporting visual A3, direct coord, and local OCR strategies."""
 
-    kind: Literal["vision", "coord", "ocr", "local_model"] = "vision"
+    kind: Literal["vision", "coord", "ocr"] = "vision"
     a3: A3Spec | None = None
     instruction: str | None = None
     x: float | None = None
@@ -110,9 +110,9 @@ class Locator(BaseModel):
     def _validate_fields(self) -> "Locator":
         if self.coord_frame is not None and self.kind != "coord":
             raise ValueError("`coord_frame` can only be used with coordinate locators (x, y)")
-        if self.kind in ("vision", "local_model"):
+        if self.kind == "vision":
             if self.a3 is None and not (self.instruction and self.instruction.strip()):
-                raise ValueError(f"Locator kind={self.kind!r} requires `a3` or non-empty `instruction`")
+                raise ValueError("Locator kind='vision' requires `a3` or non-empty `instruction`")
         elif self.kind == "coord":
             if self.x is None or self.y is None:
                 raise ValueError("Locator kind='coord' requires both `x` and `y` in [0, 1000]")

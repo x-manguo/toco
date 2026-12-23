@@ -258,13 +258,37 @@ def test_decision1_contradiction_fallback_recovers_point():
     assert res.point_px is not None
 
 
-def test_reserved_ocr_and_local_model_stubs_raise_not_implemented():
+def test_ocr_backend_works_and_local_model_removed():
+    from pydantic import ValidationError
+    from toco.tools.locate import OcrLocatorBackend
+
+    def fake_ocr(paths: list[str]):
+        return (
+            [
+                {
+                    "path": paths[0],
+                    "width": 1080,
+                    "height": 2400,
+                    "blocks": [
+                        {"text": "设置", "x0": 0.40, "y0": 0.20, "x1": 0.60, "y1": 0.24, "conf": 0.99},
+                    ],
+                }
+            ],
+            5.0,
+        )
+
     client = ScriptedDecisionClient([])
-    reg = LocatorRegistry(Decision1LocatorBackend(client))
+    reg = LocatorRegistry(
+        Decision1LocatorBackend(client),
+        ocr_backend=OcrLocatorBackend(ocr_runner=fake_ocr),
+    )
     img = Image.new("RGB", (1080, 2400), (0, 0, 0))
 
-    with pytest.raises(NotImplementedStrategyError):
-        reg.locate(img, Locator(kind="ocr", ocr_text="设置"))
+    res = reg.locate(img, Locator(kind="ocr", ocr_text="设置"))
+    assert res.found is True
+    assert res.backend == "local_ocr"
+    assert res.api_calls == 0
+    assert res.point_norm is not None and 495.0 <= res.point_norm[0] <= 505.0
 
-    with pytest.raises(NotImplementedStrategyError):
-        reg.locate(img, Locator(kind="local_model", instruction="齿轮图标"))
+    with pytest.raises(ValidationError):
+        Locator(kind="local_model", instruction="齿轮图标")  # type: ignore[arg-type]

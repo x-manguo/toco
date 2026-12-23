@@ -38,6 +38,7 @@ void ble_store_config_init(void);
 
 #define BLE_KEY_KIND_KBD         1U
 #define BLE_KEY_KIND_CONSUMER    2U
+#define BLE_KEY_KIND_SYSCTRL     3U
 #define BLE_MAX_SEQ_EVENTS       32U
 
 typedef struct {
@@ -110,6 +111,24 @@ static const uint8_t s_ble_report_map[] = {
     0x75, 0x08,        /*   Report Size (8) */
     0x95, 0x01,        /*   Report Count (1) */
     0x81, 0x03,        /*   Input (Const,Var,Abs) - 1 byte padding -> 2 bytes total */
+    0xC0,              /* End Collection */
+
+    /* Report ID 3: System Control (0x81 Power Down, 0x82 Sleep, 0x83 Wake Up -> KEY_WAKEUP 143) */
+    0x05, 0x01,        /* Usage Page (Generic Desktop) */
+    0x09, 0x80,        /* Usage (System Control) */
+    0xA1, 0x01,        /* Collection (Application) */
+    0x85, 0x03,        /*   Report ID (3) */
+    0x15, 0x00,        /*   Logical Minimum (0) */
+    0x25, 0x01,        /*   Logical Maximum (1) */
+    0x75, 0x01,        /*   Report Size (1) */
+    0x95, 0x03,        /*   Report Count (3) */
+    0x09, 0x81,        /*   bit0: System Power Down (0x81) */
+    0x09, 0x82,        /*   bit1: System Sleep (0x82) */
+    0x09, 0x83,        /*   bit2: System Wake Up (0x83 -> KEY_WAKEUP -> KEYCODE_WAKEUP) */
+    0x81, 0x02,        /*   Input (Data,Var,Abs) */
+    0x75, 0x05,        /*   Report Size (5) */
+    0x95, 0x01,        /*   Report Count (1) */
+    0x81, 0x03,        /*   Input (Const,Var,Abs) - 5-bit padding -> 1 byte total */
     0xC0               /* End Collection */
 };
 
@@ -129,15 +148,18 @@ static const uint8_t s_hid_info[4] = {0x11, 0x01, TOCO_BLE_COUNTRY_CODE, 0x02};
 static const uint8_t s_ref_kbd_in[2]   = {0x01, 0x01};
 static const uint8_t s_ref_kbd_out[2]  = {0x01, 0x02};
 static const uint8_t s_ref_cons_in[2]  = {0x02, 0x01};
+static const uint8_t s_ref_sys_in[2]   = {0x03, 0x01};
 
 static uint8_t s_battery_level = TOCO_BLE_INITIAL_BATTERY_PCT;
 static uint8_t s_protocol_mode = 0x01; /* Report Protocol */
 static uint8_t s_last_kbd_in[8] = {0};
 static uint8_t s_last_kbd_led = 0;
 static uint8_t s_last_cons_in[2] = {0};
+static uint8_t s_last_sys_in[1] = {0};
 
 static uint16_t s_h_kbd_in = 0;
 static uint16_t s_h_cons_in = 0;
+static uint16_t s_h_sys_in = 0;
 static uint16_t s_h_batt = 0;
 
 static volatile uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
@@ -166,6 +188,8 @@ static int gatt_static_read_cb(uint16_t conn_h, uint16_t attr_h, struct ble_gatt
         case 8: return os_mbuf_append(ctxt->om, s_ref_cons_in, 2) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
         case 9: return os_mbuf_append(ctxt->om, s_last_kbd_in, sizeof(s_last_kbd_in)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
         case 10: return os_mbuf_append(ctxt->om, s_last_cons_in, sizeof(s_last_cons_in)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+        case 11: return os_mbuf_append(ctxt->om, s_ref_sys_in, 2) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+        case 12: return os_mbuf_append(ctxt->om, s_last_sys_in, sizeof(s_last_sys_in)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
         default: return BLE_ATT_ERR_UNLIKELY;
     }
 }
@@ -311,6 +335,23 @@ static const struct ble_gatt_svc_def s_gatt_svcs[] = {
                         .att_flags = BLE_ATT_F_READ | BLE_ATT_F_READ_ENC,
                         .access_cb = gatt_static_read_cb,
                         .arg = (void *)8,
+                    },
+                    {0},
+                },
+            },
+            {
+                /* System Control Input Report (ID 3: Power Down / Sleep / Wake Up) */
+                .uuid = BLE_UUID16_DECLARE(BLE_CHR_REPORT_UUID16),
+                .access_cb = gatt_static_read_cb,
+                .arg = (void *)12,
+                .val_handle = &s_h_sys_in,
+                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC | BLE_GATT_CHR_F_NOTIFY,
+                .descriptors = (struct ble_gatt_dsc_def[]) {
+                    {
+                        .uuid = BLE_UUID16_DECLARE(BLE_DSC_REP_REF_UUID16),
+                        .att_flags = BLE_ATT_F_READ | BLE_ATT_F_READ_ENC,
+                        .access_cb = gatt_static_read_cb,
+                        .arg = (void *)11,
                     },
                     {0},
                 },
@@ -484,6 +525,20 @@ static bool send_ble_report(uint8_t kind, const uint8_t report[8]) {
         if (!om) return false;
         return ble_gatts_notify_custom(ch, s_h_cons_in, om) == 0;
     }
+    if (kind == BLE_KEY_KIND_SYSCTRL) {
+        uint8_t usage = report[0];
+        uint8_t bits = 0;
+        switch (usage) {
+            case 0x81: bits = (1U << 0); break; /* System Power Down */
+            case 0x82: bits = (1U << 1); break; /* System Sleep */
+            case 0x83: bits = (1U << 2); break; /* System Wake Up -> KEY_WAKEUP (143) */
+            default:   bits = 0;         break;
+        }
+        s_last_sys_in[0] = bits;
+        struct os_mbuf *om = ble_hs_mbuf_from_flat(s_last_sys_in, 1);
+        if (!om) return false;
+        return ble_gatts_notify_custom(ch, s_h_sys_in, om) == 0;
+    }
     return false;
 }
 
@@ -501,6 +556,7 @@ static void ble_key_player_task(void *arg) {
                 if (s_key_abort) {
                     send_ble_report(BLE_KEY_KIND_KBD, zero8);
                     send_ble_report(BLE_KEY_KIND_CONSUMER, zero8);
+                    send_ble_report(BLE_KEY_KIND_SYSCTRL, zero8);
                     s_key_abort = false;
                     ok = false;
                     break;
@@ -523,6 +579,7 @@ static void ble_key_player_task(void *arg) {
         } else if (s_key_abort) {
             send_ble_report(BLE_KEY_KIND_KBD, zero8);
             send_ble_report(BLE_KEY_KIND_CONSUMER, zero8);
+            send_ble_report(BLE_KEY_KIND_SYSCTRL, zero8);
             s_key_abort = false;
         }
     }

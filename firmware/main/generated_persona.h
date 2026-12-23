@@ -4,18 +4,25 @@
 #include <stdint.h>
 
 #define TOCO_FW_VER_MAJOR 0
-#define TOCO_FW_VER_MINOR 1
+#define TOCO_FW_VER_MINOR 3
 #define TOCO_FW_VER_PATCH 0
 
 #define TOCO_PERSONA_ID              "generic_open_hid"
 
-/* USB OTG Touch Screen Persona */
+/* USB OTG Dual-Profile Personas (Android PID 0x4001 vs iOS PID 0x4002) */
 #define TOCO_USB_VID                 0x1209U
 #define TOCO_USB_PID                 0x70C0U
+#define TOCO_USB_ANDROID_PID         0x4001U
 #define TOCO_USB_BCD_DEVICE          0x0100U
 #define TOCO_USB_MANUFACTURER        "Toco"
 #define TOCO_USB_PRODUCT             "Toco HID Touch"
 #define TOCO_USB_SERIAL              "TOCO0001"
+#define TOCO_USB_IOS_VID             0x1209U
+#define TOCO_USB_IOS_PID             0x4002U
+#define TOCO_USB_IOS_BCD_DEVICE      0x0100U
+#define TOCO_USB_IOS_MANUFACTURER    "HID Peripheral"
+#define TOCO_USB_IOS_PRODUCT         "USB HID Combo Input"
+#define TOCO_USB_IOS_SERIAL          "TOCO-I001"
 #define TOCO_TOUCH_LOGICAL_MAX_X     10800U
 #define TOCO_TOUCH_LOGICAL_MAX_Y     10800U
 #define TOCO_TOUCH_PHYSICAL_W_001CM  3450U

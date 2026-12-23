@@ -15,13 +15,13 @@ from toco.storage.media import MediaStore
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="toco", description="Toco Mobile GUI Agent CLI (M0)")
+    p = argparse.ArgumentParser(prog="toco", description="Toco Mobile GUI Agent CLI (v5.3)")
     p.add_argument("--serial", default=None, help="Explicit ADB device serial")
     p.add_argument("--data-dir", default=None, help="Override runtime data directory")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     d = sub.add_parser("doctor", help="Run non-destructive environment & device health checks")
-    d.add_argument("--probe-gemini", action="store_true", help="Also run a live Gemini Decision-1 ping")
+    d.add_argument("--probe-gemini", action="store_true", help="Also run a live Gemini Decision API ping")
 
     o = sub.add_parser("observe", help="Capture one validated screenshot and record a RunRecord")
     o.add_argument("--export-html", default=None, help="Optional path to export offline HTML trace report")
@@ -96,23 +96,27 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if env.ok else 1
 
         if args.cmd == "bridge":
-            if args.action == "status":
-                bh = rt.driver.bridge_health()
-                print(json.dumps(bh, ensure_ascii=False, indent=2))
-                return 0 if bh.get("ok") else 1
-            if args.action == "start":
-                res = rt.driver.start_bridge(return_to_previous=not args.no_back)  # type: ignore[call-arg]
-                print(json.dumps(res, ensure_ascii=False, indent=2))
-                return 0 if res.get("health", {}).get("ok") else 1
-            if args.action == "stop":
-                rt.driver.stop_bridge()
-                print(json.dumps({"ok": True, "stopped": True}, ensure_ascii=False, indent=2))
-                return 0
-            if args.action == "sync-token":
-                dest = settings.repo_root / ".private" / "bridge_token"
-                saved = rt.driver.sync_bridge_token(dest)
-                print(json.dumps({"ok": True, "saved_to": str(saved), "mode": "0600"}, ensure_ascii=False, indent=2))
-                return 0
+            try:
+                if args.action == "status":
+                    bh = rt.driver.bridge_health()
+                    print(json.dumps(bh, ensure_ascii=False, indent=2))
+                    return 0 if bh.get("ok") else 1
+                if args.action == "start":
+                    res = rt.driver.start_bridge(return_to_previous=not args.no_back)  # type: ignore[call-arg]
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                    return 0 if res.get("health", {}).get("ok") else 1
+                if args.action == "stop":
+                    rt.driver.stop_bridge()
+                    print(json.dumps({"ok": True, "stopped": True}, ensure_ascii=False, indent=2))
+                    return 0
+                if args.action == "sync-token":
+                    dest = settings.repo_root / ".private" / "bridge_token"
+                    saved = rt.driver.sync_bridge_token(dest)
+                    print(json.dumps({"ok": True, "saved_to": str(saved), "mode": "0600"}, ensure_ascii=False, indent=2))
+                    return 0
+            except TocoError as exc:
+                print(json.dumps({"ok": False, "error_code": exc.error_code, "error": str(exc)}, ensure_ascii=False, indent=2))
+                return 1
 
         return 2
     finally:

@@ -1,11 +1,12 @@
-"""Production localization engine: Decision-1 (`d1_expand_v2_guarded`) + pluggable LocatorRegistry.
+"""Production localization engine: Decision visual locator (`d1_expand_v2_guarded`), local OCR, and LocatorRegistry.
 
 Faithful port of the empirically validated `d1_expand_v2_guarded` pipeline:
 - Stage 1: full-screen 1-based 5x11 ortho (`vis1 >= 0.25`, `none_cutoff=0.50`, anti-split-vote + soft centroid)
 - Stage 2: outward-expanded 350x350 ROI paired 2-image (`1080x640` wide strip + `630x630` 4-palette adaptive 7x7 ortho)
 - Guard: self-consistency contradiction fallback (`s1_vis >= 0.65` and `s2_pt is None`) -> 2D `zoom_3stage`
 
-OCR fast-path and local offline GUI models are registered as clean stub interfaces (not enabled in M0).
+Local zero-cost OCR (`OcrLocatorBackend`) routes `kind="ocr"` through `toco.tools.ocr_engine` and
+transparently falls back to `vision` whenever the caller also supplies visual fallback descriptors.
 """
 from __future__ import annotations
 
@@ -14,13 +15,16 @@ import colorsys
 from dataclasses import dataclass, field
 import io
 from pathlib import Path
+import re
+import tempfile
+import time
 from typing import Any, Protocol
 
 from PIL import Image, ImageDraw, ImageFont
 
 from toco.core.coords import norm_to_pixel, pixel_to_norm
 from toco.core.types import Locator, NotImplementedStrategyError, TocoValidationError
-from toco.models.gateway import DECISION1_INPUT_PRICE_PER_MILLION, DecisionClient
+from toco.models.gateway import DECISION_INPUT_PRICE_PER_MILLION, DecisionClient
 from toco.storage.media import MediaStore
 from toco.tools.recorder import RunRecorder
 
@@ -701,11 +705,11 @@ class CoordLocatorBackend:
 
 
 class Decision1LocatorBackend:
-    """Production `d1_expand_v2_guarded` visual locator powered by Gemini Decision-1."""
+    """Production `d1_expand_v2_guarded` visual locator powered by the Decision model."""
 
-    name = "decision1_expand_v2_guarded"
+    name = "decision_expand_v2_guarded"
 
-    def __init__(self, client: DecisionClient, *, model: str = "gemini-decision-1"):
+    def __init__(self, client: DecisionClient, *, model: str = "gemini-decision-2"):
         self.client = client
         self.model = model
 
@@ -719,7 +723,7 @@ class Decision1LocatorBackend:
         api_ok = bool(res.get("api_ok"))
         in_tok = int((res.get("response") or {}).get("usage", {}).get("total_input_tokens", 0)) if api_ok else 0
         lat = float(res.get("latency_ms", 0.0))
-        cost = in_tok * DECISION1_INPUT_PRICE_PER_MILLION / 1_000_000.0
+        cost = in_tok * DECISION_INPUT_PRICE_PER_MILLION / 1_000_000.0
         if recorder is not None:
             recorder.record_model_call(
                 model=self.model,
@@ -1110,18 +1114,94 @@ class Decision1LocatorBackend:
             api_calls=calls,
             input_tokens=in_tok,
             latency_ms=round(total_lat, 2),
-            cost_usd=in_tok * DECISION1_INPUT_PRICE_PER_MILLION / 1_000_000.0,
+            cost_usd=in_tok * DECISION_INPUT_PRICE_PER_MILLION / 1_000_000.0,
             api_ok=api_ok,
             artifacts=artifacts,
             trace=trace,
-            error=None if api_ok else "Decision-1 API call failed",
+            error=None if api_ok else f"{self.model} API call failed",
+        )
+
+    def locate_from_coarse_seed(
+        self,
+        image: Image.Image,
+        locator: Locator,
+        *,
+        seed_px: list[int],
+        s1_vis: float | None = 1.0,
+        s1_meta: dict[str, Any] | None = None,
+        recorder: RunRecorder | None = None,
+        media: MediaStore | None = None,
+    ) -> LocateResult:
+        """Skip Stage-1 by reusing a fused-prefetch coarse seed and jump straight to Stage-2 7x7 refinement."""
+        inst = locator.resolved_instruction()
+        rgb = image.convert("RGB")
+        roi2 = compute_micro_box(rgb.size, seed_px)
+        s2 = self._stage2_adaptive_ortho7_soft(rgb, inst, roi2, recorder=recorder, media=media)
+        calls = 1
+        in_tok = s2["in_tok"]
+        total_lat = s2["latency_ms"]
+        api_ok = s2["api_ok"]
+        confs: list[float | None] = [s2["vis_conf"], s2["col_conf"], s2["row_conf"]]
+        artifacts: dict[str, str] = dict(s2["artifacts"])
+        pt: list[int] | None = s2["pt"]
+
+        triggered = should_trigger_contradiction_fallback(s1_vis, True, pt)
+        trace: dict[str, Any] = {
+            "instruction": inst,
+            "prefetched_stage1": True,
+            "s1": s1_meta or {"vis1": s1_vis, "center_pt": seed_px},
+            "roi2": roi2,
+            "s2": {k: s2[k] for k in ("palette", "vis", "col", "row", "col_none_p", "row_none_p", "pt")},
+            "contradiction_fallback_triggered": triggered,
+        }
+
+        if triggered and api_ok:
+            fb = self._fallback_zoom_3stage(rgb, inst, recorder=recorder)
+            calls += fb["api_calls"]
+            in_tok += fb["input_tokens"]
+            total_lat += fb["latency_ms"]
+            api_ok = api_ok and fb["api_ok"]
+            pt = fb["point_pixel"]
+            confidence = fb["confidence"]
+            trace["fallback_zoom3"] = fb
+        else:
+            valid_confs = [float(v) for v in confs if isinstance(v, (int, float))]
+            confidence = round(min(valid_confs), 4) if pt is not None and valid_confs else None
+
+        pt_norm: list[float] | None = None
+        if pt is not None:
+            nx, ny = pixel_to_norm(pt[0], pt[1], rgb.size)
+            pt_norm = [nx, ny]
+            if media is not None:
+                cross = render_crosshair_preview(rgb, pt)
+                cid, _, _ = media.save_image(cross, tag="d2_hit_fused")
+                artifacts["crosshair_preview_id"] = cid
+
+        return LocateResult(
+            found=pt is not None and api_ok,
+            backend=f"{self.name}_fused_s2",
+            point_px=pt,
+            point_norm=pt_norm,
+            confidence=confidence,
+            api_calls=calls,
+            input_tokens=in_tok,
+            latency_ms=round(total_lat, 2),
+            cost_usd=in_tok * DECISION_INPUT_PRICE_PER_MILLION / 1_000_000.0,
+            api_ok=api_ok,
+            artifacts=artifacts,
+            trace=trace,
+            error=None if api_ok else f"{self.model} API call failed",
         )
 
 
-class OcrLocatorStub:
-    """Reserved OCR fast-path locator interface (not enabled in M0)."""
+class OcrLocatorBackend:
+    """Zero-cost local OCR exact-text locator backed by unified `toco.tools.ocr_engine` matcher."""
 
-    name = "ocr_stub"
+    name = "local_ocr"
+
+    def __init__(self, *, ocr_backend_name: str | None = None, ocr_runner: Any | None = None):
+        self.ocr_backend_name = ocr_backend_name
+        self.ocr_runner = ocr_runner
 
     def locate(
         self,
@@ -1131,40 +1211,84 @@ class OcrLocatorStub:
         recorder: RunRecorder | None = None,
         media: MediaStore | None = None,
     ) -> LocateResult:
-        raise NotImplementedStrategyError(
-            "OCR fast-path (`kind='ocr'`) is reserved for a later milestone and not enabled in M0. "
-            "Use `kind='vision'` with structured A3 description instead."
-        )
+        target = (locator.ocr_text or "").strip()
+        if not target:
+            raise TocoValidationError("OcrLocatorBackend requires non-empty `ocr_text`")
+        target_norm = re.sub(r"\s+", "", target)
+        if not target_norm:
+            raise TocoValidationError("OcrLocatorBackend requires non-whitespace `ocr_text`")
 
+        t0 = time.perf_counter()
+        try:
+            from toco.tools.ocr_engine import locate_ocr_exact_on_image
 
-class LocalModelLocatorStub:
-    """Reserved local offline GUI model locator interface (not enabled in M0)."""
+            status, pt_norm, blk, match_mode = locate_ocr_exact_on_image(
+                image,
+                target,
+                ocr_backend=self.ocr_backend_name,
+                ocr_runner=self.ocr_runner,
+            )
+        except Exception as exc:
+            lat = round((time.perf_counter() - t0) * 1000.0, 2)
+            return LocateResult(
+                found=False,
+                backend=self.name,
+                latency_ms=lat,
+                api_ok=True,
+                error=f"ocr_runtime_error: {type(exc).__name__}: {exc}",
+                trace={"ocr_text": target},
+            )
 
-    name = "local_model_stub"
+        lat = round((time.perf_counter() - t0) * 1000.0, 2)
+        if status == "unique" and pt_norm is not None:
+            nx, ny = float(pt_norm[0]), float(pt_norm[1])
+            px, py = norm_to_pixel(nx, ny, image.size)
+            return LocateResult(
+                found=True,
+                backend=self.name,
+                point_px=[px, py],
+                point_norm=[nx, ny],
+                confidence=1.0,
+                api_calls=0,
+                input_tokens=0,
+                latency_ms=lat,
+                cost_usd=0.0,
+                api_ok=True,
+                trace={
+                    "ocr_text": target,
+                    "matched_text": str((blk or {}).get("text") or ""),
+                    "match_mode": match_mode,
+                },
+            )
 
-    def locate(
-        self,
-        image: Image.Image,
-        locator: Locator,
-        *,
-        recorder: RunRecorder | None = None,
-        media: MediaStore | None = None,
-    ) -> LocateResult:
-        raise NotImplementedStrategyError(
-            "Local GUI grounding model (`kind='local_model'`) is reserved and not enabled in M0. "
-            "Use `kind='vision'` (Decision-1) instead."
+        match_cnt = int((blk or {}).get("match_count", 0)) if status == "ambiguous" else 0
+        err = f"ocr_text_ambiguous:{match_cnt}" if status == "ambiguous" else "ocr_text_not_found"
+        return LocateResult(
+            found=False,
+            backend=self.name,
+            latency_ms=lat,
+            api_calls=0,
+            cost_usd=0.0,
+            api_ok=True,
+            error=err,
+            trace={"ocr_text": target, "matches": match_cnt, "match_mode": match_mode},
         )
 
 
 class LocatorRegistry:
     """Dispatches Locator specifications to the matching registered LocatorBackend."""
 
-    def __init__(self, decision_backend: LocatorBackend):
+    def __init__(
+        self,
+        decision_backend: LocatorBackend,
+        *,
+        ocr_backend: LocatorBackend | None = None,
+        ocr_backend_name: str | None = None,
+    ):
         self._backends: dict[str, LocatorBackend] = {
             "vision": decision_backend,
             "coord": CoordLocatorBackend(),
-            "ocr": OcrLocatorStub(),
-            "local_model": LocalModelLocatorStub(),
+            "ocr": ocr_backend if ocr_backend is not None else OcrLocatorBackend(ocr_backend_name=ocr_backend_name),
         }
 
     def register(self, kind: str, backend: LocatorBackend) -> None:
@@ -1172,6 +1296,32 @@ class LocatorRegistry:
 
     def available_backends(self) -> dict[str, str]:
         return {k: v.name for k, v in self._backends.items()}
+
+    def _run_locate(
+        self,
+        backend: LocatorBackend,
+        image: Image.Image,
+        locator: Locator,
+        *,
+        recorder: RunRecorder | None,
+        media: MediaStore | None,
+    ) -> LocateResult:
+        res = backend.locate(image, locator, recorder=recorder, media=media)
+        if (
+            locator.kind == "ocr"
+            and not res.found
+            and (locator.a3 is not None or bool(locator.instruction and locator.instruction.strip()))
+            and "vision" in self._backends
+        ):
+            fallback_loc = Locator(
+                kind="vision",
+                a3=locator.a3,
+                instruction=locator.instruction,
+            )
+            vres = self._backends["vision"].locate(image, fallback_loc, recorder=recorder, media=media)
+            vres.trace = {**dict(vres.trace or {}), "ocr_fallback_reason": res.error or "not_found"}
+            return vres
+        return res
 
     def locate(
         self,
@@ -1186,14 +1336,14 @@ class LocatorRegistry:
             raise TocoValidationError(f"Unsupported locator kind: {locator.kind!r}")
 
         if recorder is None:
-            return backend.locate(image, locator, recorder=None, media=media)
+            return self._run_locate(backend, image, locator, recorder=None, media=media)
 
         with recorder.span(
             kind="substep",
             name=f"locate.{locator.kind}",
             input_data=locator.model_dump(exclude_none=True),
         ) as sp:
-            res = backend.locate(image, locator, recorder=recorder, media=media)
+            res = self._run_locate(backend, image, locator, recorder=recorder, media=media)
             if not res.api_ok:
                 sp.status = "error"
             elif res.found:

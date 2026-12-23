@@ -28,7 +28,6 @@ runs/
 *.sqlite3
 device.lock
 *.lock
-!uv.lock
 
 # Local pending roadbooks (user-specific unpromoted drafts)
 knowledge_base/local/*
@@ -47,3 +46,10 @@ firmware/sdkconfig.old
 .DS_Store
 .vscode/
 .idea/
+
+# External showcase demo videos (hosted separately, not tracked in Git)
+showcase/videos/*.mp4
+showcase/previews/
+
+# Android build outputs
+android/*/build/

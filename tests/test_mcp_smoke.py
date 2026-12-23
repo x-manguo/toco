@@ -35,21 +35,24 @@ def test_mcp_server_tool_listing_and_invocation(tmp_path: Path):
             "type_text",
             "press_key",
             "wait",
-            "locate",
             "crop_zoom",
+            "record_video",
+            "run_python",
             "touch_down",
             "touch_move",
             "move_until",
             "touch_up",
+            "run_script",
+            "query_roadbook",
+            "add_user_tip",
+            "save_app_roadbook",
             "need_human",
             "inspect_run",
             "view_image",
-            "build_collage",
-            "read_roadbook",
-            "write_roadbook",
-            "note",
+            "subtask_control",
+            "inspect_subagent_brief",
         }
-        assert expected.issubset(names)
+        assert names == expected
 
         # Call observe -> CallToolResult(content=[TextContent(envelope JSON), ImageContent(jpeg)])
         obs_res = await server.call_tool("observe", {})
@@ -60,16 +63,18 @@ def test_mcp_server_tool_listing_and_invocation(tmp_path: Path):
         env = json.loads(text_block.text)
         assert env["ok"] is True and env["tool"] == "observe"
 
-        # Call tap via coord
-        tap_res = await server.call_tool("tap", {"x": 500, "y": 500, "wait_after_s": 0.0})
+        # Call tap via coord (including count=3 multi-tap)
+        tap_res = await server.call_tool("tap", {"x": 500, "y": 500, "count": 3, "interval_ms": 10, "wait_after_s": 0.0})
         tap_blocks = list(tap_res.content)
         tap_env = json.loads(next(b for b in tap_blocks if isinstance(b, mcp_types.TextContent)).text)
         assert tap_env["ok"] is True and tap_env["data"]["locator_backend"] == "coord"
+        assert tap_env["data"]["count"] == 3
 
-        # Call type_text with reserved method='typing'
-        typing_res = await server.call_tool("type_text", {"text": "hello", "method": "typing", "wait_after_s": 0.0})
-        typing_env = json.loads(next(b for b in list(typing_res.content) if isinstance(b, mcp_types.TextContent)).text)
-        assert typing_env["ok"] is False and typing_env["status"] == "not_implemented"
+        # Verify pure-touch type_text schema has no keyboard-dependent flags
+        tt_tool = next(t for t in tools if t.name == "type_text")
+        tt_schema = getattr(tt_tool, "input_schema", None) or getattr(tt_tool, "inputSchema", {})
+        tt_props = set((tt_schema.get("properties") or {}).keys())
+        assert not (tt_props & {"method", "clear_first", "clear", "press_enter", "intent"})
 
         # Call inspect_run -> returns TextContent only (no image bloat)
         ins_res = await server.call_tool("inspect_run", {"run_id": "latest", "mode": "children"})
@@ -95,6 +100,7 @@ def test_mcp_stdio_entrypoint_boot_and_tool_call(tmp_path: Path):
             command=sys.executable,
             args=["-m", "toco.hosts.mcp_server"],
             env={
+                "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
                 "TOCO_DATA_DIR": str(tmp_path / "stdio_data"),
                 "PATH": "/usr/bin:/bin:/opt/homebrew/bin",
             },
@@ -105,11 +111,12 @@ def test_mcp_stdio_entrypoint_boot_and_tool_call(tmp_path: Path):
                 tools_res = await session.list_tools()
                 names = {t.name for t in tools_res.tools}
                 assert "observe" in names and "tap" in names and "inspect_run" in names
+                assert len(names) == 24
 
-                rb_res = await session.call_tool("read_roadbook", {"name": "android_common"})
+                rb_res = await session.call_tool("query_roadbook", {})
                 payload = json.loads(rb_res.content[0].text)
                 assert payload["ok"] is True
-                assert "A3" in payload["data"]["content"]
+                assert payload["tool"] == "query_roadbook"
 
     asyncio.run(_run_stdio())
 
@@ -130,15 +137,24 @@ def test_mcp_write_roadbook_isolated(tmp_path: Path):
 
     async def _run() -> None:
         w_res = await server.call_tool(
-            "write_roadbook",
-            {"name": "music_app", "content": "# Music\n- [按钮] 加入歌单 vs 加入播放队列", "tier": "local"},
+            "save_app_roadbook",
+            {
+                "slug": "music_app",
+                "app_name": "音乐测试",
+                "alias": "music",
+                "index_body": "# 音乐测试\n- 首页：推荐流与底部导航",
+                "pages": {
+                    "player": "---\nid: player\ntitle: 播放页\nparent: index\n---\n- 按钮：加入歌单 vs 加入播放队列",
+                },
+            },
         )
         w_env = json.loads(w_res.content[0].text)
-        assert w_env["ok"] is True and w_env["data"]["tier"] == "local"
+        assert w_env["ok"] is True and w_env["data"]["slug"] == "music_app"
 
-        r_res = await server.call_tool("read_roadbook", {"name": "music_app"})
+        r_res = await server.call_tool("query_roadbook", {"app": "music_app", "pages": ["player"]})
         r_env = json.loads(r_res.content[0].text)
-        assert r_env["ok"] is True and "加入歌单" in r_env["data"]["content"]
+        assert r_env["ok"] is True
+        assert "加入歌单" in json.dumps(r_env["data"], ensure_ascii=False)
 
     try:
         asyncio.run(_run())

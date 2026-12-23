@@ -1,10 +1,10 @@
-"""Closed-loop visual streaming touch controller (`move_until`) powered by Gemini Decision-1.
+"""Closed-loop visual streaming touch controller (`move_until`) powered by Gemini Decision.
 
 Supports:
 - 1D horizontal/vertical continuous alignment (including non-linear variable-gain sliders with
-  visual distractors) using Decision-1 relative alignment judgment + overshoot-damped bisection.
+  visual distractors) using Decision relative alignment judgment + overshoot-damped bisection.
 - 2D free-plane target sliding (e.g. long-press radial/pie menu) with post-move visual confirmation.
-- Explicit `release=True|False` control so L3 can either let Decision-1 complete end-to-end OR hold
+- Explicit `release=True|False` control so L3 can either let Decision complete end-to-end OR hold
   the finger at the converged spot for upper-layer visual audit before calling `touch_up`.
 """
 from __future__ import annotations
@@ -19,7 +19,7 @@ from PIL import Image, ImageDraw
 from toco.core.coords import norm_box_to_pixel, norm_to_pixel, pixel_to_norm
 from toco.core.types import Locator, TocoValidationError
 from toco.devices.base import DeviceDriver
-from toco.models.gateway import DECISION1_INPUT_PRICE_PER_MILLION, DecisionClient
+from toco.models.gateway import DECISION_INPUT_PRICE_PER_MILLION, DecisionClient
 from toco.storage.media import MediaStore
 from toco.tools.locate import LocatorRegistry, _parse_choice, _parse_noul, img_part, overview_with_roi, resolution_scale
 from toco.tools.recorder import RunRecorder
@@ -115,9 +115,9 @@ VISUAL_MODE_PRESETS: dict[str, tuple[str, str, str]] = {
         "可移动游标/指示物在目标位置下方",
     ),
     "rotation": (
-        "旋转对象呈「左低右高」逆时针倾斜（左端在绿色水平目标线下方、右端在上方）",
-        "旋转对象已经完全水平校平，与绿色水平目标线重合（几乎无肉眼可见夹角）",
-        "旋转对象呈「左高右低」顺时针倾斜（左端在绿色水平目标线上方、右端在下方）",
+        "旋转对象呈「左低右高」逆时针倾斜（左端在水平参考基准线下方、右端在上方）",
+        "旋转对象已经完全水平校平，与水平参考基准线重合（几乎无肉眼可见夹角）",
+        "旋转对象呈「左高右低」顺时针倾斜（左端在水平参考基准线上方、右端在下方）",
     ),
     "scale": (
         "当前对象尺寸比目标参考框偏小",
@@ -197,10 +197,10 @@ def judge_1d_alignment(
     goal: str,
     axis: Literal["horizontal", "vertical"] = "horizontal",
     watch_box_norm: list[float] | None = None,
-    model: str = "gemini-decision-1",
+    model: str = "gemini-decision-2",
     recorder: RunRecorder | None = None,
 ) -> AlignmentJudgment:
-    """Ask Decision-1 whether the moving indicator is before, aligned with, or past the target.
+    """Ask Decision whether the moving indicator is before, aligned with, or past the target.
 
     When `watch_box_norm` is provided, sends a paired 2-image view:
     [low-res full-screen overview with red ROI, high-res upscaled crop of the watch region]
@@ -272,7 +272,7 @@ def judge_1d_alignment(
     api_ok = bool(res.get("api_ok"))
     in_tok = int((res.get("response") or {}).get("usage", {}).get("total_input_tokens", 0)) if api_ok else 0
     lat = float(res.get("latency_ms", 0.0))
-    cost = in_tok * DECISION1_INPUT_PRICE_PER_MILLION / 1_000_000.0
+    cost = in_tok * DECISION_INPUT_PRICE_PER_MILLION / 1_000_000.0
     if recorder is not None:
         recorder.record_model_call(
             model=model,
@@ -299,40 +299,6 @@ def judge_1d_alignment(
         cost_usd=cost,
         probabilities={str(k): round(float(v), 4) for k, v in probs.items()},
     )
-
-
-def compute_damped_step(
-    relation: str,
-    *,
-    last_sign: int,
-    base_far_step: float,
-    base_slight_step: float,
-    min_step: float,
-    damping_scale: float,
-) -> tuple[int, float, float]:
-    """Compute signed delta step and updated damping scale with overshoot-halving convergence.
-
-    Returns (sign, signed_delta_norm, next_damping_scale).
-    - `far_neg` / `slight_neg` -> sign = +1 (move right / down)
-    - `far_pos` / `slight_pos` -> sign = -1 (move left / up)
-    - `aligned` -> sign = 0, delta = 0
-    """
-    if relation == "aligned":
-        return 0, 0.0, damping_scale
-
-    sign = 1 if relation.endswith("_neg") else -1
-    next_scale = damping_scale
-    if last_sign != 0 and sign != last_sign:
-        # Direction reversed (overshoot!) -> damp step aggressively for guaranteed bisection convergence
-        next_scale = max(0.15, damping_scale * 0.5)
-
-    if relation.startswith("far_"):
-        raw = base_far_step * next_scale
-    else:
-        raw = base_slight_step * next_scale
-
-    mag = max(min_step, raw)
-    return sign, sign * mag, next_scale
 
 
 def compute_1d_next_target(
@@ -399,7 +365,7 @@ def run_move_until_1d(
     bracket_tol_norm: float = 14.0,
     max_iters: int = 10,
     wait_after_move_s: float = 0.25,
-    model: str = "gemini-decision-1",
+    model: str = "gemini-decision-2",
 ) -> dict[str, Any]:
     """Closed-loop 1D visual alignment loop with bracket-bisection convergence."""
     max_iters = max(1, min(20, int(max_iters)))
@@ -439,7 +405,7 @@ def run_move_until_1d(
 
             if not judge.api_ok or judge.relation is None:
                 sp.status = "error"
-                sp.summary = f"Iter {it}: Decision-1 alignment check failed"
+                sp.summary = f"Iter {it}: Decision alignment check failed"
                 sp.output = {"api_ok": judge.api_ok, "relation": judge.relation}
                 sp.artifacts = {"screenshot_id": mid}
                 history.append({"iter": it, "error": "alignment_api_failed", "media_id": mid})
@@ -450,7 +416,7 @@ def run_move_until_1d(
             )
             if is_aligned:
                 converged = True
-                converged_reason = "decision1_aligned"
+                converged_reason = "decision_aligned"
                 sp.status = "ok"
                 sp.summary = f"Iter {it}: ALIGNED (rel={judge.relation}, done={judge.done_score})"
                 sp.output = {
@@ -567,7 +533,7 @@ def probe_advance_direction(
     *,
     goal: str,
     watch_box_norm: list[float] | None = None,
-    model: str = "gemini-decision-1",
+    model: str = "gemini-decision-2",
     recorder: RunRecorder | None = None,
 ) -> dict[str, Any]:
     """Compare before/after probe frames to decide whether the probed finger direction moves closer or farther."""
@@ -601,7 +567,7 @@ def probe_advance_direction(
     api_ok = bool(res.get("api_ok"))
     in_tok = int((res.get("response") or {}).get("usage", {}).get("total_input_tokens", 0)) if api_ok else 0
     lat = float(res.get("latency_ms", 0.0))
-    cost = in_tok * DECISION1_INPUT_PRICE_PER_MILLION / 1_000_000.0
+    cost = in_tok * DECISION_INPUT_PRICE_PER_MILLION / 1_000_000.0
     if recorder is not None:
         recorder.record_model_call(
             model=model,
@@ -638,7 +604,7 @@ def judge_observable_state(
     neg_label: str | None = None,
     pos_label: str | None = None,
     watch_box_norm: list[float] | None = None,
-    model: str = "gemini-decision-1",
+    model: str = "gemini-decision-2",
     recorder: RunRecorder | None = None,
 ) -> AlignmentJudgment:
     """Single-frame concrete visual observable classifier (far_neg / slight_neg / aligned / slight_pos / far_pos).
@@ -712,7 +678,7 @@ def judge_observable_state(
     api_ok = bool(res.get("api_ok"))
     in_tok = int((res.get("response") or {}).get("usage", {}).get("total_input_tokens", 0)) if api_ok else 0
     lat = float(res.get("latency_ms", 0.0))
-    cost = in_tok * DECISION1_INPUT_PRICE_PER_MILLION / 1_000_000.0
+    cost = in_tok * DECISION_INPUT_PRICE_PER_MILLION / 1_000_000.0
     if recorder is not None:
         recorder.record_model_call(
             model=model,
@@ -782,7 +748,7 @@ def run_move_until_progress(
     probe_step_norm: float = 75.0,
     max_iters: int = 11,
     wait_after_move_s: float = 0.25,
-    model: str = "gemini-decision-1",
+    model: str = "gemini-decision-2",
 ) -> dict[str, Any]:
     """Cross-modal 1D closed-loop controller: concrete single-frame visual observable + auto-coupling probe + bracket bisection."""
     max_iters = max(1, min(20, int(max_iters)))
@@ -849,6 +815,24 @@ def run_move_until_progress(
         sp0.summary = f"Initial state ({eff_visual_mode}): {j0.relation} (done={j0.done_score})"
         sp0.output = {"relation": j0.relation, "done_score": j0.done_score, "probabilities": j0.probabilities}
         sp0.artifacts = {"screenshot_id": img0_id}
+
+    if not j0.api_ok or j0.relation is None:
+        return {
+            "api_ok": False,
+            "converged": False,
+            "converged_reason": "initial_state_api_error",
+            "axis": axis,
+            "visual_mode": eff_visual_mode,
+            "resolved_direction": "none",
+            "coupling": 1.0,
+            "probe": None,
+            "iterations": 0,
+            "total_tokens": total_tokens,
+            "total_cost_usd": round(total_cost, 6),
+            "history": [],
+            "last_media_id": img0_id,
+            "last_path": str(img0_path),
+        }
 
     if j0.relation == "aligned" or (j0.done_score is not None and j0.done_score >= 0.80):
         return {
@@ -1025,7 +1009,7 @@ def run_move_until_progress(
             )
             if is_aligned:
                 converged = True
-                converged_reason = "decision1_aligned"
+                converged_reason = "decision_aligned"
                 sp.status = "ok"
                 sp.summary = f"Iter {it}: ALIGNED (rel={judge.relation}, done={judge.done_score})"
                 sp.output = {
@@ -1167,7 +1151,7 @@ def run_move_until_free(
     watch_box_norm: list[float] | None = None,
     max_iters: int = 3,
     wait_after_move_s: float = 0.25,
-    model: str = "gemini-decision-1",
+    model: str = "gemini-decision-2",
 ) -> dict[str, Any]:
     """2D free-plane closed-loop move (e.g. sliding held finger into a popped-up radial menu or desktop folder)."""
     loc_spec = target_locator or Locator(kind="vision", instruction=goal)
@@ -1204,7 +1188,7 @@ def run_move_until_free(
             last_media_id = after_id
             last_path = str(after_path)
 
-            # Confirm arrival visually via Decision-1 noul check with paired high-res ROI zoom
+            # Confirm arrival visually via Decision noul check with paired high-res ROI zoom
             # so compact highlights/hover states (e.g. folder glow, radial bubble) are crystal clear!
             eff_box = watch_box_norm
             if eff_box is None and loc.point_norm is not None:
@@ -1247,7 +1231,7 @@ def run_move_until_free(
             )
             api_ok = bool(check.get("api_ok"))
             in_tok = int((check.get("response") or {}).get("usage", {}).get("total_input_tokens", 0)) if api_ok else 0
-            cost = in_tok * DECISION1_INPUT_PRICE_PER_MILLION / 1_000_000.0
+            cost = in_tok * DECISION_INPUT_PRICE_PER_MILLION / 1_000_000.0
             total_cost += cost
             total_tokens += in_tok
             if recorder is not None:
@@ -1262,8 +1246,8 @@ def run_move_until_free(
                     http_status=check.get("http_status"),
                 )
             arrived_val, _ = _parse_noul((check.get("response") or {}).get("answers", {}), "arrived")
-            converged = arrived_val is not None and arrived_val >= 0.70
-            sp.status = "ok"
+            converged = bool(api_ok and arrived_val is not None and arrived_val >= 0.70)
+            sp.status = "ok" if api_ok else "error"
             sp.summary = f"Iter {it}: slid to norm={loc.point_norm}, arrived={arrived_val}"
             sp.output = {
                 "point_norm": loc.point_norm,
@@ -1308,7 +1292,7 @@ def _draw_steer_hud(
     draw = ImageDraw.Draw(out)
     s = resolution_scale(image.size)
     trail_w = max(2, int(round(6 * s)))
-    # Past trail gives 0-thinking Decision-1 direct pixel-space memory of where the finger came from
+    # Past trail gives 0-thinking Decision direct pixel-space memory of where the finger came from
     if len(trail_px) >= 2:
         for i in range(len(trail_px) - 1):
             draw.line((trail_px[i][0], trail_px[i][1], trail_px[i + 1][0], trail_px[i + 1][1]), fill=(56, 189, 248), width=trail_w)
@@ -1348,9 +1332,9 @@ def run_move_until_steer(
     watch_box_norm: list[float] | None = None,
     max_iters: int = 12,
     wait_after_move_s: float = 0.25,
-    model: str = "gemini-decision-1",
+    model: str = "gemini-decision-2",
 ) -> dict[str, Any]:
-    """2D 8-direction x 3-step-size reactive pilot driven by Decision-1 with live spatial HUD overlay."""
+    """2D 8-direction x 3-step-size reactive pilot driven by Decision with live spatial HUD overlay."""
     max_iters = max(1, min(20, int(max_iters)))
     total_cost = 0.0
     total_tokens = 0
@@ -1487,7 +1471,7 @@ def run_move_until_steer(
             api_ok = bool(res.get("api_ok"))
             in_tok = int((res.get("response") or {}).get("usage", {}).get("total_input_tokens", 0)) if api_ok else 0
             lat = float(res.get("latency_ms", 0.0))
-            cost = in_tok * DECISION1_INPUT_PRICE_PER_MILLION / 1_000_000.0
+            cost = in_tok * DECISION_INPUT_PRICE_PER_MILLION / 1_000_000.0
             total_cost += cost
             total_tokens += in_tok
             if recorder is not None:
@@ -1503,7 +1487,7 @@ def run_move_until_steer(
                 )
             if not api_ok:
                 sp.status = "error"
-                sp.summary = f"Iter {it}: Decision-1 steer API failed"
+                sp.summary = f"Iter {it}: Decision steer API failed"
                 stop_reason = "api_error"
                 break
 

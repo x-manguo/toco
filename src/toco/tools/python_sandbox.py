@@ -53,7 +53,6 @@ ALLOWED_IMPORTS: frozenset[str] = frozenset(
         "random",
         "itertools",
         "functools",
-        "operator",
         "collections",
         "heapq",
         "bisect",

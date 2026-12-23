@@ -4,12 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "toco"
-version = "0.1.0"
-description = "Mobile GUI Agent framework (M0: Shell A Antigravity MCP + Decision-1 d1_expand_v2_guarded + ADB HAL)"
+version = "0.5.3"
+description = "Toco Lab v5.3 Mobile GUI Agent framework (Python Script Orchestration + Decision-2 + Directory Roadbooks + Pure-Touch + ADB/UVC/ESP32 HAL)"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "mcp>=1.2.0",
+    "numpy>=2.0.0",
     "pillow>=11.0.0",
     "pydantic>=2.10.0",
 ]
@@ -18,10 +19,14 @@ dependencies = [
 dev = [
     "pytest>=8.3.0",
 ]
+ocr-hybrid = [
+    "rapidocr>=2.0.0",
+    "onnxruntime>=1.19.0",
+    "opencv-python-headless>=4.10.0",
+]
 hardware = [
     "pyserial>=3.5",
     "pyyaml>=6.0",
-    "numpy>=2.0.0",
     "opencv-python-headless>=4.10.0",
 ]
 

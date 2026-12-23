@@ -217,48 +217,83 @@ def test_mcp_subtask_control_hard_locks_runaway_worker(tmp_path: Path):
         def press_key(self, key: str) -> None:
             pass
 
+    class _MockVisionClient:
+        def create_decision(self, payload: dict[str, Any]) -> dict[str, Any]:
+            qs = payload.get("questions", {})
+            if "same_state" in qs:
+                return {
+                    "api_ok": True,
+                    "http_status": 200,
+                    "latency_ms": 5.0,
+                    "response": {"answers": {"same_state": {"noul": 0.96, "confidence": 0.99}}, "usage": {"total_input_tokens": 100}},
+                }
+            return {
+                "api_ok": True,
+                "http_status": 200,
+                "latency_ms": 5.0,
+                "response": {
+                    "answers": {
+                        "visible": {"noul": 0.96, "confidence": 0.99},
+                        "col": {"choice": "c3", "probabilities": {"c3": 0.96, "none": 0.01}},
+                        "row": {"choice": "r6", "probabilities": {"r6": 0.96, "none": 0.01}},
+                    },
+                    "usage": {"total_input_tokens": 100},
+                },
+            }
+
+        def health_probe(self, *, model: str = "gemini-decision-2") -> dict[str, Any]:
+            return {"ok": True}
+
     driver = FakeDriver()
     settings = TocoSettings(
         data_dir=tmp_path / "data",
         knowledge_base_dir=tmp_path / "kb",
     )
-    rt = TocoRuntime(settings, driver=driver, decision_client=object())  # type: ignore[arg-type]
+    rt = TocoRuntime(settings, driver=driver, decision_client=_MockVisionClient())
     server = build_mcp_server(rt)
     tools = {t.name: t.fn for t in server._tool_manager.list_tools()}
     assert "subtask_control" in tools
 
-    # In IDLE mode, tap works transparently without supervision lock
+    # In IDLE mode, L3 tap(x, y) works transparently without supervision lock
     res0 = json.loads(tools["tap"](x=500, y=500)[0].text)
     assert res0["ok"] is True and "supervision" not in res0["data"]
     assert driver.taps == 1
 
-    # Start subtask with unchanged_limit=2 -> 2 identical taps trigger escalate soft_lock
+    # Start subtask with unchanged_limit=2
     st_start = json.loads(tools["subtask_control"](action="start", goal="Test lock", checkpoint_every=10, unchanged_limit=2)[0].text)
     assert st_start["ok"] is True
 
-    r1 = json.loads(tools["tap"](x=500, y=500, intent="第一次点保存")[0].text)
-    assert r1["status"] == "ok" and driver.taps == 2
-    r2 = json.loads(tools["tap"](x=500, y=500, intent="第二次点保存")[0].text)
+    # L2 direct normalized coords on single-step tap are now ALLOWED (still fully watched by unchanged-screen watchdog!)
+    r1 = json.loads(tools["tap"](x=500, y=500)[0].text)
+    assert r1["ok"] is True and r1["status"] == "ok" and driver.taps == 2
+
+    # 2nd identical unchanged tap triggers escalate soft_lock
+    r2 = json.loads(tools["tap"](visual_appearance="确认按钮")[0].text)
     assert r2["status"] == "escalate" and driver.taps == 3
     assert r2["data"]["supervision"]["packet"]["collage_media_id"] is not None
 
     # 3rd tap MUST be blocked by soft_lock with ZERO physical touch!
-    r3 = json.loads(tools["tap"](x=500, y=500, intent="失控第三次点击")[0].text)
+    r3 = json.loads(tools["tap"](visual_appearance="确认按钮")[0].text)
     assert r3["ok"] is False and r3["status"] == "blocked" and r3["error_code"] == "SUBTASK_LOCKED"
     assert driver.taps == 3  # Physical tap count did NOT increase!
 
     # L3 inspects step 1 with HD image, then takes over (receives HD latest screenshot!) and finishes
     insp = tools["subtask_control"](action="inspect_step", step_no=1, include_image=True, marked=True)
     insp_data = json.loads(insp[0].text)
-    assert insp_data["ok"] is True and insp_data["data"]["step_record"]["intent"] == "第一次点保存"
+    assert insp_data["ok"] is True and insp_data["data"]["step_record"]["tool"] == "tap"
     assert len(insp) == 2  # JSON + ImageContent
 
-    tk = tools["subtask_control"](action="takeover")
+    # Unauthorized takeover without supervisor_token MUST be blocked (blocks runaway L2 self-unlock!)
+    tk_denied = json.loads(tools["subtask_control"](action="takeover")[0].text)
+    assert tk_denied["ok"] is False and tk_denied["error_code"] == "SUPERVISOR_TOKEN_REQUIRED"
+
+    sup_tok = st_start["data"]["supervisor_token"]
+    tk = tools["subtask_control"](action="takeover", supervisor_token=sup_tok)
     assert len(tk) == 2  # takeover delivers lossless latest HD screenshot for precise aiming!
-    r4 = json.loads(tools["tap"](x=200, y=200, intent="L3接管点击")[0].text)
+    r4 = json.loads(tools["tap"](x=200, y=200)[0].text)
     assert r4["ok"] is True and driver.taps == 4
 
-    tools["subtask_control"](action="finish", summary="done")
+    tools["subtask_control"](action="finish", summary="done", supervisor_token=sup_tok)
     assert rt.supervisor.is_active() is False
     rt.store.close()
 
@@ -501,7 +536,8 @@ def test_compact_9panel_collage_incremental_window_and_scroll_watchdogs(tmp_path
     # 2. Incremental collage window (starts after last_reviewed_step), zero text labels, exact COLLAGE MAP
     media = MediaStore(tmp_path / "media")
     sup = SubtaskSupervisor(media=media, store=None)
-    sup.start(goal="Check incremental collage", checkpoint_every=9, unchanged_limit=2)
+    st_init = sup.start(goal="Check incremental collage", checkpoint_every=9, unchanged_limit=2)
+    tok1 = st_init["supervisor_token"]
 
     screens = [
         _make_screen((245, 245, 245), box=(20 + i * 22, 120 + i * 45, 120 + i * 22, 240 + i * 45), box_color=(30 + i * 15, 100, 210 - i * 15))
@@ -553,6 +589,7 @@ def test_compact_9panel_collage_incremental_window_and_scroll_watchdogs(tmp_path
     assert len(pkt2["collage_tiles"]) == 5
 
     # 3. 0-token BLIND_SCROLL_STREAK (6 consecutive swipes) triggers escalation
+    sup.finish()
     sup.start(goal="Blind scroll test", checkpoint_every=9, unchanged_limit=2)
     triggered_scroll = None
     for i in range(6):
@@ -572,6 +609,7 @@ def test_compact_9panel_collage_incremental_window_and_scroll_watchdogs(tmp_path
     assert triggered_scroll is not None and "BLIND_SCROLL_STREAK" in triggered_scroll
 
     # 4. 0-token SCROLL_OSCILLATION (up -> down -> up -> down) triggers escalation
+    sup.finish()
     sup.start(goal="Scroll oscillation test", checkpoint_every=9, unchanged_limit=2)
     dirs = [("up", 770.0, 270.0), ("down", 270.0, 770.0), ("up", 770.0, 270.0), ("down", 270.0, 770.0)]
     triggered_osc = None

@@ -1,7 +1,6 @@
-"""Unit tests for the 3-layer unified abstraction:
-- Layer 1: `touch_move` 8-direction + bounded `toward`, `tap(verify_target=True)`, `readonly.decide`
+"""Unit tests for streaming touch Layer 1 & Layer 2:
+- Layer 1: `touch_move` 8-direction + bounded `toward`, `tap(verify_target=True)`
 - Layer 2: `move_until(axis='steer')` 8-direction x 3-step pilot & `blocked` bailout
-- Layer 3: `run_plan` (`do` + `verify_target` + `expect` audit, `repeat_until`, `branch` + `bailout`, `assert`)
 """
 from __future__ import annotations
 
@@ -67,13 +66,7 @@ def test_layer1_touch_move_direction_and_toward_and_verify_target(tmp_path: Path
     settings = TocoSettings(data_dir=tmp_path / "data", allow_sibling_dev_fallbacks=False)
     rt = TocoRuntime(settings, driver=driver, decision_client=client, session_title="layer1_unit")
     try:
-        # 1. readonly.decide (yes/no & multi-way choice)
-        d_yn = rt.readonly.decide("是否有弹窗？")
-        assert d_yn.ok and d_yn.data["yes"] is True and d_yn.data["score"] == 0.88
-        d_ch = rt.readonly.decide("当前页面是？", choices={"home": "桌面", "settings": "设置"})
-        assert d_ch.ok and d_ch.data["choice"] == "home"
-
-        # 2. tap(verify_target=True) passes when score >= 0.65
+        # 1. tap(verify_target=True) passes when score >= 0.65
         t_ok = rt.actions.tap(Locator(kind="coord", x=500, y=500), verify_target=True, wait_after_s=0.0)
         assert t_ok.ok and t_ok.data["verification"]["verified"] is True
         assert len(driver.taps) == 1
@@ -164,141 +157,3 @@ def test_steer_8dir_pilot_converges_and_handles_blocked(tmp_path: Path):
         rt2.actions.touch_up(td2.data["touch_id"], wait_after_s=0.0)
     finally:
         rt2.close()
-
-
-def test_run_plan_happy_path_audit_brake_and_branch_bailout(tmp_path: Path):
-    class ScriptedPlanOracle:
-        def __init__(self, responses: list[dict[str, Any]]):
-            self.responses = list(responses)
-            self.idx = 0
-
-        def create_decision(self, payload: dict[str, Any]) -> dict[str, Any]:
-            ans = self.responses[min(self.idx, len(self.responses) - 1)]
-            self.idx += 1
-            return {
-                "api_ok": True,
-                "http_status": 200,
-                "latency_ms": 10.0,
-                "response": {"usage": {"total_input_tokens": 350}, "answers": ans},
-            }
-
-        def health_probe(self) -> dict[str, Any]:
-            return {"ok": True}
-
-    # 1. Happy path: branch(popup -> tap close) -> repeat_until(1 swipe -> found) -> tap(verify_target+expect) -> assert
-    driver = StreamingFakeDriver()
-    oracle = ScriptedPlanOracle(
-        [
-            {"answer": {"choice": "popup", "confidence": 0.95, "probabilities": {"popup": 0.95}}},  # branch
-            {"answer": {"noul": 0.12, "confidence": 0.9}},  # repeat_until iter 0 (not visible yet)
-            {"answer": {"noul": 0.88, "confidence": 0.9}},  # repeat_until iter 1 (visible!)
-            {"answer": {"noul": 0.84, "confidence": 0.9}},  # tap verify_target
-            {"answer": {"noul": 0.92, "confidence": 0.9}},  # tap expect audit
-            {"answer": {"noul": 0.95, "confidence": 0.9}},  # final assert
-        ]
-    )
-    settings = TocoSettings(data_dir=tmp_path / "data_p1", allow_sibling_dev_fallbacks=False)
-    rt = TocoRuntime(settings, driver=driver, decision_client=oracle, session_title="plan_happy")
-    try:
-        res = rt.planner.run_plan(
-            name="happy_playbook",
-            steps=[
-                {
-                    "op": "branch",
-                    "prompt": "check popup",
-                    "cases": {
-                        "popup": {
-                            "when": "popup visible",
-                            "then": [{"op": "do", "action": "tap", "args": {"locator": {"x": 500, "y": 700}, "wait_after_s": 0.0}}],
-                        },
-                        "clean": {"when": "clean", "then": []},
-                    },
-                },
-                {
-                    "op": "repeat_until",
-                    "until": "about row visible",
-                    "max_iters": 4,
-                    "do": {"action": "swipe", "args": {"direction": "up", "wait_after_s": 0.0}},
-                },
-                {
-                    "op": "do",
-                    "action": "tap",
-                    "args": {"locator": {"x": 500, "y": 400}, "wait_after_s": 0.0},
-                    "verify_target": True,
-                    "expect": "about page opened",
-                },
-                {"op": "assert", "expect": "device model shown"},
-            ],
-        )
-        assert res.ok is True
-        assert res.data["completed_steps"] == 5  # branch + nested tap + repeat_until + tap + assert
-        assert res.data["collage_path"] and Path(res.data["collage_path"]).exists()
-    finally:
-        rt.close()
-
-    # 2. Audit failure brakes immediately and SKIPS Step 2!
-    driver2 = StreamingFakeDriver()
-    oracle2 = ScriptedPlanOracle([{"answer": {"noul": 0.08, "confidence": 0.95}}])
-    settings2 = TocoSettings(data_dir=tmp_path / "data_p2", allow_sibling_dev_fallbacks=False)
-    rt2 = TocoRuntime(settings2, driver=driver2, decision_client=oracle2, session_title="plan_brake")
-    try:
-        res2 = rt2.planner.run_plan(
-            name="audit_brake",
-            steps=[
-                {"op": "do", "action": "tap", "args": {"locator": {"x": 500, "y": 500}, "wait_after_s": 0.0}, "expect": "wrong page"},
-                {"op": "do", "action": "press_key", "args": {"key": "home", "wait_after_s": 0.0}},
-            ],
-        )
-        assert res2.ok is False and res2.data["stop_reason"] == "audit_failed" and res2.data["stopped_at"] == "1"
-        assert len(res2.data["step_logs"]) == 1
-        assert len(driver2.keys) == 0  # Step 2 press_key NEVER ran!
-    finally:
-        rt2.close()
-
-    # 3. Branch `"bailout"` stops cleanly and hands back to L3
-    driver3 = StreamingFakeDriver()
-    oracle3 = ScriptedPlanOracle([{"answer": {"choice": "login", "confidence": 0.99, "probabilities": {"login": 0.99}}}])
-    settings3 = TocoSettings(data_dir=tmp_path / "data_p3", allow_sibling_dev_fallbacks=False)
-    rt3 = TocoRuntime(settings3, driver=driver3, decision_client=oracle3, session_title="plan_bailout")
-    try:
-        res3 = rt3.planner.run_plan(
-            name="branch_bailout",
-            steps=[
-                {
-                    "op": "branch",
-                    "prompt": "check screen",
-                    "cases": {
-                        "normal": {"when": "normal list", "then": []},
-                        "login": {"when": "login required", "then": "bailout"},
-                    },
-                },
-                {"op": "do", "action": "tap", "args": {"locator": {"x": 500, "y": 500}, "wait_after_s": 0.0}},
-            ],
-        )
-        assert res3.ok is False and res3.data["stop_reason"] == "bailout"
-        assert len(driver3.taps) == 0  # Subsequent tap never ran!
-    finally:
-        rt3.close()
-
-
-def test_run_plan_accepts_flat_mcp_args_without_nested_locator(tmp_path: Path):
-    driver = StreamingFakeDriver()
-    settings = TocoSettings(data_dir=tmp_path / "data_flat", allow_sibling_dev_fallbacks=False)
-    rt = TocoRuntime(settings, driver=driver, session_title="plan_flat_args")
-    try:
-        res = rt.planner.run_plan(
-            name="flat_mcp_args",
-            steps=[
-                {"op": "do", "action": "tap", "args": {"x": 865, "y": 885, "kind": "coord", "wait_after_s": 0.0}},
-                {"op": "do", "action": "tap", "args": {"x": 820, "y": 800, "wait_after_s": 0.0}},
-                {
-                    "op": "do",
-                    "action": "type_text",
-                    "args": {"text": "hello", "method": "clipboard_ctrl_v", "x": 300, "y": 400, "wait_after_s": 0.0},
-                },
-            ],
-        )
-        assert res.ok is True and res.data["completed_steps"] == 3
-        assert len(driver.taps) == 3
-    finally:
-        rt.close()

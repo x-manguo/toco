@@ -183,7 +183,7 @@ def test_gboard_chip_rejects_far_left_system_bubble_without_silent_fallback(tmp_
         res = rt.actions.type_text("test", method="gboard_chip", wait_after_s=0.0)
         assert res.ok is False
         assert res.status == "not_found"
-        assert res.error_code == "gboard_chip_not_found"
+        assert res.error_code == "clipboard_chip_not_found"
         assert len(driver.taps) == 0
         assert driver.paste_count == 0
     finally:

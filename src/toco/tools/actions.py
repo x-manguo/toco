@@ -3,7 +3,7 @@
 Hard boundaries:
 - Zero ADB calls (talks strictly to DeviceDriver HAL under DeviceGate).
 - NEVER silently dismisses popups; always returns the latest screenshot for agent judgment.
-- Pre-tap pixel-diff blocker is disabled in M0 (via NoopPreTapCheck).
+- Pre-tap pixel-diff blocker is disabled by default (`pre_tap_check=None`).
 """
 from __future__ import annotations
 
@@ -26,7 +26,6 @@ from toco.core.types import (
 from toco.devices.base import DeviceDriver, DeviceGate
 from toco.models.gateway import DecisionClient
 from toco.storage.media import FrameCache, MediaStore
-from toco.tools.hooks import NoopPreTapCheck, PreTapCheck
 from toco.tools.judge import verify_marked_target
 from toco.tools.locate import LocateResult, LocatorRegistry
 from toco.tools.recorder import RunRecorder
@@ -127,8 +126,8 @@ class ActionTools:
         locators: LocatorRegistry,
         text_inputs: TextInputRegistry,
         decision_client: DecisionClient | None = None,
-        decision_model: str = "gemini-decision-1",
-        pre_tap_check: PreTapCheck | None = None,
+        decision_model: str = "gemini-decision-2",
+        pre_tap_check: Any | None = None,
         on_snapshot: Callable[[ObservationSnapshot], None] | None = None,
         on_action_fingerprint: Callable[[str, str, str], dict[str, Any] | None] | None = None,
         budget_check: Callable[[], dict[str, Any] | None] | None = None,
@@ -142,7 +141,7 @@ class ActionTools:
         self.text_inputs = text_inputs
         self.decision_client = decision_client
         self.decision_model = decision_model
-        self.pre_tap_check = pre_tap_check or NoopPreTapCheck()
+        self.pre_tap_check = pre_tap_check
         self._on_snapshot = on_snapshot
         self._on_action_fingerprint = on_action_fingerprint
         self._budget_check = budget_check
@@ -223,17 +222,23 @@ class ActionTools:
         self,
         locator: Locator,
         *,
+        count: int = 1,
+        interval_ms: int = 80,
         wait_after_s: float = 0.45,
         verify_target: bool = False,
         verify_threshold: float = 0.65,
         fresh_capture: bool = False,
     ) -> ResultEnvelope:
         t0 = time.perf_counter()
+        eff_count = max(1, min(20, int(count)))
+        eff_interval = max(20, min(500, int(interval_ms)))
         with self.recorder.span(
             kind="tool",
             name="tap",
             input_data={
                 "locator": locator.model_dump(exclude_none=True),
+                "count": eff_count,
+                "interval_ms": eff_interval,
                 "wait_after_s": wait_after_s,
                 "verify_target": verify_target,
             },
@@ -260,13 +265,14 @@ class ActionTools:
 
                     if not loc.found or loc.point_px is None:
                         status = "error" if not loc.api_ok else "not_found"
+                        err_suffix = f" ({loc.error})" if loc.error else ""
                         env = ResultEnvelope(
                             ok=False,
                             status=status,
                             run_id=sp.run_id,
                             tool="tap",
                             error_code="locate_api_error" if not loc.api_ok else "target_not_found",
-                            summary=f"未定位到目标：{locator.resolved_instruction()}",
+                            summary=f"未定位到目标：{locator.resolved_instruction()}{err_suffix}",
                             data={
                                 "locator": locator.model_dump(exclude_none=True),
                                 "locate": {
@@ -274,6 +280,7 @@ class ActionTools:
                                     "confidence": loc.confidence,
                                     "api_calls": loc.api_calls,
                                     "cost_usd": round(loc.cost_usd, 6),
+                                    "error": loc.error,
                                     "trace": loc.trace,
                                 },
                                 "screen_size": [before_snap.width, before_snap.height],
@@ -340,34 +347,43 @@ class ActionTools:
                             }
                             return env
 
-                    pre_check = self.pre_tap_check.check(
-                        before_image=before_img,
-                        latest_image=None,
-                        point_px=(px, py),
-                        instruction=locator.resolved_instruction(),
-                    )
-                    if not pre_check.allow_tap:
-                        env = ResultEnvelope(
-                            ok=False,
-                            status="blocked",
-                            run_id=sp.run_id,
-                            tool="tap",
-                            error_code="pre_tap_blocked",
-                            summary=f"点击前钩子拦截：{pre_check.reason}",
-                            data={"pre_tap_check": pre_check.details, "point_norm": loc.point_norm},
-                            screenshot_id=before_snap.media_id,
-                            screenshot_path=before_snap.image_path,
-                            duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                    if self.pre_tap_check is not None:
+                        pre_check = self.pre_tap_check.check(
+                            before_image=before_img,
+                            latest_image=None,
+                            point_px=(px, py),
+                            instruction=locator.resolved_instruction(),
                         )
-                        sp.status = "blocked"
-                        sp.summary = env.summary
-                        sp.output = env.data
-                        sp.artifacts = {"screenshot_id": before_snap.media_id, **loc.artifacts}
-                        return env
+                        if not pre_check.allow_tap:
+                            env = ResultEnvelope(
+                                ok=False,
+                                status="blocked",
+                                run_id=sp.run_id,
+                                tool="tap",
+                                error_code="pre_tap_blocked",
+                                summary=f"点击前钩子拦截：{pre_check.reason}",
+                                data={"pre_tap_check": pre_check.details, "point_norm": loc.point_norm},
+                                screenshot_id=before_snap.media_id,
+                                screenshot_path=before_snap.image_path,
+                                duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                            )
+                            sp.status = "blocked"
+                            sp.summary = env.summary
+                            sp.output = env.data
+                            sp.artifacts = {"screenshot_id": before_snap.media_id, **loc.artifacts}
+                            return env
 
                     t_ex0 = time.perf_counter()
                     self._invalidate_frame_cache()
-                    self.driver.tap(px, py)
+                    if eff_count == 1:
+                        self.driver.tap(px, py)
+                    elif eff_count == 2:
+                        self.driver.double_tap(px, py, interval_ms=eff_interval)
+                    else:
+                        for i in range(eff_count):
+                            self.driver.tap(px, py)
+                            if i + 1 < eff_count:
+                                time.sleep(eff_interval / 1000.0)
                     driver_exec_ms = round((time.perf_counter() - t_ex0) * 1000.0, 1)
 
                     t_w0 = time.perf_counter()
@@ -387,6 +403,7 @@ class ActionTools:
                     else None
                 )
                 data: dict[str, Any] = {
+                    "count": eff_count,
                     "point_norm": loc.point_norm,
                     "point_px": loc.point_px,
                     "confidence": loc.confidence,
@@ -470,14 +487,19 @@ class ActionTools:
                     loc = self._resolve_target(before_img, locator)
                     if not loc.found or loc.point_px is None:
                         status = "error" if not loc.api_ok else "not_found"
+                        err_code = "locate_api_error" if not loc.api_ok else "target_not_found"
+                        err_suffix = f" ({loc.error})" if loc.error else ""
                         env = ResultEnvelope(
                             ok=False,
                             status=status,
                             run_id=sp.run_id,
                             tool="double_tap",
-                            error_code="target_not_found",
-                            summary=f"双击目标未定位到：{locator.resolved_instruction()}",
-                            data={"locator": locator.model_dump(exclude_none=True)},
+                            error_code=err_code,
+                            summary=f"双击目标未定位到：{locator.resolved_instruction()}{err_suffix}",
+                            data={
+                                "locator": locator.model_dump(exclude_none=True),
+                                "locate": {"backend": loc.backend, "error": loc.error, "trace": loc.trace},
+                            },
                             screenshot_id=before_snap.media_id,
                             screenshot_path=before_snap.image_path,
                             duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
@@ -500,6 +522,7 @@ class ActionTools:
                     "point_px": loc.point_px,
                     "interval_ms": interval_ms,
                     "locator_backend": loc.backend,
+                    "before_screenshot_id": before_snap.media_id,
                     "foreground_package": after_snap.foreground_package,
                     "visual_delta": delta,
                 }
@@ -556,14 +579,19 @@ class ActionTools:
                     loc = self._resolve_target(before_img, locator)
                     if not loc.found or loc.point_px is None:
                         status = "error" if not loc.api_ok else "not_found"
+                        err_code = "locate_api_error" if not loc.api_ok else "target_not_found"
+                        err_suffix = f" ({loc.error})" if loc.error else ""
                         env = ResultEnvelope(
                             ok=False,
                             status=status,
                             run_id=sp.run_id,
                             tool="long_press",
-                            error_code="target_not_found",
-                            summary=f"长按目标未定位到：{locator.resolved_instruction()}",
-                            data={"locator": locator.model_dump(exclude_none=True)},
+                            error_code=err_code,
+                            summary=f"长按目标未定位到：{locator.resolved_instruction()}{err_suffix}",
+                            data={
+                                "locator": locator.model_dump(exclude_none=True),
+                                "locate": {"backend": loc.backend, "error": loc.error, "trace": loc.trace},
+                            },
                             screenshot_id=before_snap.media_id,
                             screenshot_path=before_snap.image_path,
                             duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
@@ -586,6 +614,7 @@ class ActionTools:
                     "point_px": loc.point_px,
                     "duration_ms": duration_ms,
                     "locator_backend": loc.backend,
+                    "before_screenshot_id": before_snap.media_id,
                     "foreground_package": after_snap.foreground_package,
                     "visual_delta": delta,
                 }
@@ -712,6 +741,7 @@ class ActionTools:
                     "end_px": list(p2),
                     "duration_ms": duration_ms,
                     "visual_delta": delta,
+                    "before_screenshot_id": before_snap.media_id,
                     "foreground_package": after_snap.foreground_package,
                     "timings_ms": {
                         "started_local": t_start_hms,
@@ -784,27 +814,43 @@ class ActionTools:
                 focus_ms = 0.0
                 focus_reused = False
                 with self.gate.acquire(reason="type_text"):
+                    # Ensure LAN clipboard bridge is awake BEFORE focusing an input field or capturing pre_clip_img
+                    if method in ("gboard_chip", "pure_touch_clipboard_chip", "clipboard") and hasattr(self.driver, "ensure_bridge_ready"):
+                        try:
+                            br = self.driver.ensure_bridge_ready(return_to_previous=True, wait_timeout_s=4.0)
+                            if isinstance(br, dict) and br.get("restarted"):
+                                self._invalidate_frame_cache()
+                        except Exception:
+                            pass
                     focus_info: dict[str, Any] | None = None
+                    before_type_mid: str | None = None
                     if locator is not None:
                         t_f0 = time.perf_counter()
                         pre_img, pre_snap, focus_reused = self._get_before_snapshot(
                             tag="before_type_focus", force_fresh=fresh_capture
                         )
+                        before_type_mid = pre_snap.media_id
                         loc = self._resolve_target(pre_img, locator)
                         if not loc.found or loc.point_px is None:
+                            status = "error" if not loc.api_ok else "not_found"
+                            err_code = "locate_api_error" if not loc.api_ok else "target_not_found"
+                            err_suffix = f" ({loc.error})" if loc.error else ""
                             env = ResultEnvelope(
                                 ok=False,
-                                status="not_found",
+                                status=status,
                                 run_id=sp.run_id,
                                 tool="type_text",
-                                error_code="target_not_found",
-                                summary=f"未定位到输入框：{locator.resolved_instruction()}",
-                                data={"method": method},
+                                error_code=err_code,
+                                summary=f"未定位到输入框：{locator.resolved_instruction()}{err_suffix}",
+                                data={
+                                    "method": method,
+                                    "locate": {"backend": loc.backend, "error": loc.error, "trace": loc.trace},
+                                },
                                 screenshot_id=pre_snap.media_id,
                                 screenshot_path=pre_snap.image_path,
                                 duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                             )
-                            sp.status = "not_found"
+                            sp.status = status
                             sp.summary = env.summary
                             sp.output = env.data
                             return env
@@ -813,9 +859,15 @@ class ActionTools:
                         time.sleep(0.40)
                         focus_ms = round((time.perf_counter() - t_f0) * 1000.0, 1)
                         focus_info = {"point_norm": loc.point_norm, "point_px": loc.point_px}
+                    else:
+                        cached_pre = self.frame_cache.get_if_fresh() if self.frame_cache is not None else None
+                        if cached_pre is not None:
+                            before_type_mid = cached_pre[1].media_id
+                        elif self._recent_frames:
+                            before_type_mid = self._recent_frames[-1]
 
                     pre_clip_img: Image.Image | None = None
-                    if method in ("gboard_chip", "clipboard"):
+                    if method in ("gboard_chip", "pure_touch_clipboard_chip", "clipboard"):
                         if locator is not None:
                             # Keyboard just popped after focus tap; capture a fast pre-clipboard frame for Tier-2 diff
                             try:
@@ -880,6 +932,7 @@ class ActionTools:
                     "hide_keyboard_requested": hide_keyboard,
                     "keyboard_hidden": keyboard_hidden,
                     "keyboard_hide_reason": keyboard_hide_reason,
+                    "before_screenshot_id": before_type_mid,
                     "foreground_package": after_snap.foreground_package,
                     "timings_ms": {
                         "started_local": t_start_hms,
@@ -925,6 +978,12 @@ class ActionTools:
                 return blocked
             try:
                 with self.gate.acquire(reason=f"press_key:{key}"):
+                    before_key_mid: str | None = None
+                    cached_key = self.frame_cache.get_if_fresh() if self.frame_cache is not None else None
+                    if cached_key is not None:
+                        before_key_mid = cached_key[1].media_id
+                    elif self._recent_frames:
+                        before_key_mid = self._recent_frames[-1]
                     self._invalidate_frame_cache()
                     self.driver.press_key(key)
                     if wait_after_s > 0:
@@ -933,6 +992,7 @@ class ActionTools:
 
                 data = {
                     "key": key,
+                    "before_screenshot_id": before_key_mid,
                     "foreground_package": after_snap.foreground_package,
                     "foreground_activity": after_snap.foreground_activity,
                 }
@@ -953,6 +1013,8 @@ class ActionTools:
                 sp.output = data
                 sp.artifacts = {"screenshot_id": after_snap.media_id}
                 return env
+            except NotImplementedStrategyError as exc:
+                return self._error_envelope(sp, "press_key", "not_implemented", exc.error_code, str(exc), t0)
             except TocoError as exc:
                 return self._error_envelope(sp, "press_key", "error", exc.error_code, str(exc), t0)
 
@@ -1016,14 +1078,19 @@ class ActionTools:
                     loc = self._resolve_target(before_img, locator)
                     if not loc.found or loc.point_px is None:
                         status = "error" if not loc.api_ok else "not_found"
+                        err_code = "locate_api_error" if not loc.api_ok else "target_not_found"
+                        err_suffix = f" ({loc.error})" if loc.error else ""
                         env = ResultEnvelope(
                             ok=False,
                             status=status,  # type: ignore[arg-type]
                             run_id=sp.run_id,
                             tool="touch_down",
-                            error_code="target_not_found",
-                            summary=f"未定位到按压目标：{locator.resolved_instruction()}",
-                            data={"locator": locator.model_dump(exclude_none=True)},
+                            error_code=err_code,
+                            summary=f"未定位到按压目标：{locator.resolved_instruction()}{err_suffix}",
+                            data={
+                                "locator": locator.model_dump(exclude_none=True),
+                                "locate": {"backend": loc.backend, "error": loc.error, "trace": loc.trace},
+                            },
                             screenshot_id=before_snap.media_id,
                             screenshot_path=before_snap.image_path,
                             duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
@@ -1048,6 +1115,7 @@ class ActionTools:
                     "point_px": loc.point_px,
                     "locator_backend": loc.backend,
                     "locate_cost_usd": round(loc.cost_usd, 6),
+                    "before_screenshot_id": before_snap.media_id,
                     "foreground_package": after_snap.foreground_package,
                 }
                 summary = f"已按住不放 touch_id={touch_id} norm={loc.point_norm} (TTL={ttl_ms}ms)"
@@ -1151,12 +1219,13 @@ class ActionTools:
                             extra_artifacts.update(loc.artifacts)
                             if not loc.found or loc.point_px is None:
                                 status = "error" if not loc.api_ok else "not_found"
+                                err_code = "locate_api_error" if not loc.api_ok else "target_not_found"
                                 env = ResultEnvelope(
                                     ok=False,
                                     status=status,  # type: ignore[arg-type]
                                     run_id=sp.run_id,
                                     tool="touch_move",
-                                    error_code="target_not_found",
+                                    error_code=err_code,
                                     summary=f"路径终点目标未定位到：{locator.resolved_instruction()}（手指仍保持按压）",
                                     data={"touch_id": touch_id, "finger_held": True},
                                     screenshot_id=before_snap.media_id,
@@ -1198,12 +1267,13 @@ class ActionTools:
                             extra_artifacts.update(loc.artifacts)
                             if not loc.found or loc.point_px is None:
                                 status = "error" if not loc.api_ok else "not_found"
+                                err_code = "locate_api_error" if not loc.api_ok else "target_not_found"
                                 env = ResultEnvelope(
                                     ok=False,
                                     status=status,  # type: ignore[arg-type]
                                     run_id=sp.run_id,
                                     tool="touch_move",
-                                    error_code="target_not_found",
+                                    error_code=err_code,
                                     summary=f"推进参考目标未定位到：{toward.resolved_instruction()}（手指仍保持按压）",
                                     data={"touch_id": touch_id, "finger_held": True},
                                     screenshot_id=before_snap.media_id,
@@ -1237,12 +1307,13 @@ class ActionTools:
                         extra_artifacts.update(loc.artifacts)
                         if not loc.found or loc.point_px is None:
                             status = "error" if not loc.api_ok else "not_found"
+                            err_code = "locate_api_error" if not loc.api_ok else "target_not_found"
                             env = ResultEnvelope(
                                 ok=False,
                                 status=status,  # type: ignore[arg-type]
                                 run_id=sp.run_id,
                                 tool="touch_move",
-                                error_code="target_not_found",
+                                error_code=err_code,
                                 summary=f"滑向目标未定位到：{locator.resolved_instruction()}（手指仍保持按压）",
                                 data={"touch_id": touch_id, "finger_held": True},
                                 screenshot_id=before_snap.media_id,
@@ -1279,6 +1350,7 @@ class ActionTools:
                     "point_px": [tx_px, ty_px],
                     "waypoints_executed": path_norm if path_norm else None,
                     "locate_cost_usd": round(locate_cost, 6),
+                    "before_screenshot_id": before_snap.media_id,
                     "foreground_package": after_snap.foreground_package,
                 }
                 summary = (
@@ -1334,11 +1406,11 @@ class ActionTools:
         release: bool = False,
         wait_after_move_s: float = 0.25,
     ) -> ResultEnvelope:
-        """Closed-loop visual streaming move powered by Decision-1.
+        """Closed-loop visual streaming move powered by the Decision model.
 
         Set `release=False` (default) to pause at the converged position while keeping the finger
         held down so the upper planner can visually confirm before calling `touch_up`.
-        Set `release=True` to automatically lift the finger once Decision-1 confirms convergence.
+        Set `release=True` to automatically lift the finger once the Decision model confirms convergence.
         """
         t0 = time.perf_counter()
         with self.recorder.span(
@@ -1364,6 +1436,12 @@ class ActionTools:
                     raise TocoValidationError("move_until requires a configured DecisionClient")
 
                 with self.gate.acquire(reason="move_until"):
+                    before_mu_mid: str | None = None
+                    cached_mu = self.frame_cache.get_if_fresh() if self.frame_cache is not None else None
+                    if cached_mu is not None:
+                        before_mu_mid = cached_mu[1].media_id
+                    elif self._recent_frames:
+                        before_mu_mid = self._recent_frames[-1]
                     self._invalidate_frame_cache()
                     active = self.driver.active_touch()
                     if active is None or active.get("touch_id") != touch_id:
@@ -1470,6 +1548,7 @@ class ActionTools:
                 data = {
                     **res,
                     "touch_id": touch_id,
+                    "before_screenshot_id": before_mu_mid,
                     "release_requested": release,
                     "released": release_info is not None,
                     "release_info": release_info,
@@ -1521,6 +1600,12 @@ class ActionTools:
         ) as sp:
             try:
                 with self.gate.acquire(reason="touch_up"):
+                    before_tu_mid: str | None = None
+                    cached_tu = self.frame_cache.get_if_fresh() if self.frame_cache is not None else None
+                    if cached_tu is not None:
+                        before_tu_mid = cached_tu[1].media_id
+                    elif self._recent_frames:
+                        before_tu_mid = self._recent_frames[-1]
                     self._invalidate_frame_cache()
                     info = self.driver.touch_up(touch_id, cancel=cancel)
                     if wait_after_s > 0:
@@ -1530,6 +1615,7 @@ class ActionTools:
                 data = {
                     **info,
                     "finger_held": False,
+                    "before_screenshot_id": before_tu_mid,
                     "foreground_package": after_snap.foreground_package,
                 }
                 summary = (

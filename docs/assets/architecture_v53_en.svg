@@ -1,0 +1,248 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 932" width="1180" height="932">
+  <defs>
+    <style>
+      .title { font: 700 24px -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif; fill: #0F172A; letter-spacing: -0.3px; }
+      .sub { font: 400 13px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif; fill: #475569; }
+      .kicker { font: 700 11px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; fill: #64748B; letter-spacing: 0.5px; }
+      .h2 { font: 700 14px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; fill: #0F172A; }
+      .h2-muted { font: 700 13.2px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; fill: #334155; }
+      .h3 { font: 700 12px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; fill: #1E293B; }
+      .body { font: 400 12px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; fill: #475569; }
+      .body-sm { font: 400 11.4px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; fill: #475569; }
+      .body-strong { font: 600 11.8px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; fill: #1E293B; }
+      .pill-t { fill: #F0FDFA; stroke: #99F6E4; stroke-width: 1; }
+      .pill-t-t { font: 600 11px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; fill: #0F766E; }
+      .pill-b { fill: #EFF6FF; stroke: #BFDBFE; stroke-width: 1; }
+      .pill-b-t { font: 600 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #1D4ED8; }
+      .pill-s { fill: #F8FAFC; stroke: #CBD5E1; stroke-width: 1; }
+      .pill-s-t { font: 600 11px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; fill: #475569; }
+      .pill-dark { fill: #1E293B; }
+      .pill-dark-t { font: 600 10.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; fill: #F8FAFC; }
+      .band { fill: #F8FAFC; stroke: #E2E8F0; stroke-width: 1.1; }
+      .card { fill: #FFFFFF; stroke: #CBD5E1; stroke-width: 1.1; }
+      .card-blue { fill: #FFFFFF; stroke: #2563EB; stroke-width: 1.6; }
+      .card-teal { fill: #FFFFFF; stroke: #0D9488; stroke-width: 1.5; }
+      .card-dash { fill: #FFFFFF; stroke: #94A3B8; stroke-width: 1.2; stroke-dasharray: 5 4; }
+      .gate-bar { fill: #F1F5F9; stroke: #CBD5E1; stroke-width: 1; }
+      .div-line { stroke: #E2E8F0; stroke-width: 1; }
+      .edge-b { stroke: #2563EB; stroke-width: 1.75; fill: none; }
+      .edge-t { stroke: #0D9488; stroke-width: 1.75; fill: none; }
+      .edge-s { stroke: #64748B; stroke-width: 1.4; fill: none; }
+      .edge-dash { stroke: #94A3B8; stroke-width: 1.35; stroke-dasharray: 4 4; fill: none; }
+      .elbl-b { font: 600 11.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; fill: #1D4ED8; }
+      .elbl-t { font: 600 11.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; fill: #0F766E; }
+      .elbl-s { font: 600 10.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; fill: #64748B; }
+    </style>
+
+    <pattern id="dotgrid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="0.95" fill="#E2E8F0" opacity="0.65"/>
+    </pattern>
+
+    <filter id="sh" x="-6%" y="-10%" width="112%" height="126%">
+      <feDropShadow dx="0" dy="3" stdDeviation="6" flood-color="#0F172A" flood-opacity="0.05"/>
+    </filter>
+
+    <marker id="mb" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#2563EB"/>
+    </marker>
+    <marker id="mt" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#0D9488"/>
+    </marker>
+    <marker id="ms" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#64748B"/>
+    </marker>
+    <marker id="md" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#94A3B8"/>
+    </marker>
+  </defs>
+
+  <!-- Crisp Editorial White Canvas -->
+  <rect width="1180" height="932" rx="20" fill="#FFFFFF"/>
+  <rect width="1180" height="932" rx="20" fill="url(#dotgrid)"/>
+  <rect x="0.75" y="0.75" width="1178.5" height="930.5" rx="19.25" fill="none" stroke="#E2E8F0" stroke-width="1.5"/>
+
+  <!-- ================= HEADER ================= -->
+  <text x="44" y="52" class="title">Toco System Architecture</text>
+  <text x="44" y="77" class="sub">LLMs write multi-step Python scripts · Local $0 OCR + lightweight decision engine · Pure-vision, pure-touch (zero XML tree)</text>
+
+  <rect x="900" y="34" width="236" height="34" rx="17" class="pill-t"/>
+  <text x="1018" y="55" class="pill-t-t" text-anchor="middle">Pure Vision · Pure Touch · Zero XML</text>
+
+  <!-- ========================================================================= -->
+  <!-- LEFT COLUMN: MAIN 4-LAYER EXECUTION SPINE (x=44..844, w=800)              -->
+  <!-- ========================================================================= -->
+
+  <!-- ================= LAYER 01: PLANNING & COLLABORATION ================= -->
+  <rect x="44" y="108" width="800" height="174" rx="18" class="band"/>
+  <text x="68" y="135" class="kicker">01 · PLANNING &amp; MODEL COLLABORATION (ORCHESTRATE VIA SCRIPTS, NOT FRAME-BY-FRAME TAPS)</text>
+
+  <!-- Card 1A: Main LLM -->
+  <g filter="url(#sh)">
+    <rect x="68" y="152" width="404" height="110" rx="14" class="card-blue"/>
+  </g>
+  <rect x="86" y="172" width="34" height="34" rx="9" fill="#EFF6FF" stroke="#BFDBFE"/>
+  <path d="M103 181v16M96 185l14 8M110 185l-14 8" stroke="#2563EB" stroke-width="1.9" stroke-linecap="round"/>
+  <text x="132" y="188" class="h2">Main LLM (Planner &amp; Orchestrator)</text>
+  <text x="132" y="210" class="body">Reads roadbooks, writes Python · Audits key frames</text>
+  <rect x="132" y="225" width="144" height="23" rx="6" class="pill-t"/>
+  <text x="204" y="240.5" class="pill-t-t" text-anchor="middle">75%–94% Fewer Images</text>
+  <rect x="284" y="225" width="174" height="23" rx="6" class="pill-s"/>
+  <text x="371" y="240.5" class="pill-s-t" text-anchor="middle">Direct Coords on Viewed UI</text>
+
+  <!-- Bidirectional Link: Main LLM <-> Small Model -->
+  <line x1="480" y1="207" x2="544" y2="207" class="edge-s" marker-start="url(#ms)" marker-end="url(#ms)"/>
+  <text x="512" y="194" class="elbl-s" text-anchor="middle">Delegate</text>
+  <text x="512" y="225" class="elbl-s" text-anchor="middle">Report</text>
+
+  <!-- Card 1B: Optional Small Model -->
+  <g filter="url(#sh)">
+    <rect x="552" y="152" width="268" height="110" rx="14" class="card-dash"/>
+  </g>
+  <text x="570" y="180" class="h2-muted">Small Model (Optional, Flash-Lite)</text>
+  <text x="570" y="204" class="body-sm">• Explores unfamiliar apps &amp; short flows</text>
+  <text x="570" y="225" class="body-sm">• Direct coords + 0-token loop watchdog</text>
+  <text x="570" y="246" class="body-sm">• Step budget pause + collage review</text>
+
+  <!-- ================= CORRIDOR 01 <-> 02 ================= -->
+  <line x1="242" y1="282" x2="242" y2="332" class="edge-b" marker-end="url(#mb)"/>
+  <text x="256" y="312" class="elbl-b">Send multi-step Python script</text>
+
+  <line x1="538" y1="336" x2="538" y2="286" class="edge-t" marker-end="url(#mt)"/>
+  <text x="552" y="312" class="elbl-t">Return structured data &amp; key evidence</text>
+
+  <!-- ================= LAYER 02: SANDBOX & SAFETY GATES ================= -->
+  <rect x="44" y="336" width="800" height="186" rx="18" class="band"/>
+  <text x="68" y="363" class="kicker">02 · ISOLATED PYTHON SANDBOX &amp; RUNTIME GUARDS (FREE ORCHESTRATION WITH HARD SAFETY FLOORS)</text>
+
+  <!-- Sandbox Card -->
+  <g filter="url(#sh)">
+    <rect x="68" y="378" width="752" height="76" rx="14" class="card-blue"/>
+  </g>
+  <rect x="88" y="399" width="34" height="34" rx="9" fill="#EFF6FF" stroke="#BFDBFE"/>
+  <path d="M98 411l6 5-6 5M107 421h7" stroke="#2563EB" stroke-width="1.9" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="136" y="412" class="h2">Restricted Python Sandbox (Static AST Check · Zero Host FS / Network Access)</text>
+  <text x="136" y="435" class="body">4 orthogonal primitive groups (Touch / Observe / Capture / Compute) · Loops, functions &amp; incremental emit()</text>
+
+  <!-- Integrated Safety Gates Strip -->
+  <rect x="68" y="466" width="752" height="38" rx="10" class="gate-bar"/>
+  <rect x="78" y="474" width="104" height="22" rx="6" class="pill-dark"/>
+  <text x="130" y="489" class="pill-dark-t" text-anchor="middle">RUNTIME GUARDS</text>
+  <text x="196" y="489.5" class="body-strong">① Auto Ad / Login / Pay Sentinel</text>
+  <text x="412" y="489.5" class="body-strong">② 17ms Pre-Tap Drift Check</text>
+  <text x="600" y="489.5" class="body-strong">③ Fail-Fast at Exact Line No.</text>
+
+  <!-- ================= CORRIDOR 02 <-> 03 ================= -->
+  <line x1="230" y1="522" x2="230" y2="572" class="edge-t" marker-end="url(#mt)"/>
+  <text x="244" y="552" class="elbl-t">Text matching &amp; stitching run locally ($0)</text>
+
+  <line x1="572" y1="522" x2="572" y2="572" class="edge-b" marker-end="url(#mb)"/>
+  <text x="586" y="552" class="elbl-b">Icons &amp; semantics route to Decision API</text>
+
+  <!-- ================= LAYER 03: TIERED PURE-VISION ENGINES ================= -->
+  <rect x="44" y="576" width="800" height="186" rx="18" class="band"/>
+  <text x="68" y="603" class="kicker">03 · TIERED PURE-VISION PERCEPTION &amp; DECISION LAYER (FREE FIRST, ULTRA-CHEAP FALLBACK)</text>
+
+  <!-- Card 3A: Local Free Vision Engine -->
+  <g filter="url(#sh)">
+    <rect x="68" y="618" width="346" height="126" rx="14" class="card-teal"/>
+  </g>
+  <text x="86" y="646" class="h2">Local $0 Vision Engine</text>
+  <rect x="302" y="629" width="96" height="23" rx="6" class="pill-t"/>
+  <text x="350" y="644.5" class="pill-t-t" text-anchor="middle">$0 · ~220ms</text>
+  <text x="86" y="676" class="body">• Local OCR: exact text lookup &amp; direct tap</text>
+  <text x="86" y="700" class="body">• Longshot: auto-scroll &amp; lossless vertical stitch</text>
+  <text x="86" y="724" class="body">• Pluggable: Apple Vision / RapidOCR, auto-unload</text>
+
+  <!-- Fallback Dashed Arrow 3A -> 3B -->
+  <line x1="418" y1="681" x2="469" y2="681" class="edge-dash" marker-end="url(#md)"/>
+  <text x="444" y="670" class="elbl-s" text-anchor="middle">Miss</text>
+
+  <!-- Card 3B: Lightweight Visual Decision Model -->
+  <g filter="url(#sh)">
+    <rect x="474" y="618" width="346" height="126" rx="14" class="card-blue"/>
+  </g>
+  <text x="492" y="646" class="h2">Lightweight Decision Model</text>
+  <rect x="704" y="629" width="100" height="23" rx="6" class="pill-b"/>
+  <text x="754" y="644.5" class="pill-b-t" text-anchor="middle">~$0.0001/call</text>
+  <text x="492" y="676" class="body">• Grounding: icons &amp; complex UI (0 output tok)</text>
+  <text x="492" y="700" class="body">• Extraction: universal card clustering &amp; filtering</text>
+  <text x="492" y="724" class="body">• Piggyback: free ad/risk guard on same image</text>
+
+  <!-- ================= CORRIDOR 03 <-> 04 ================= -->
+  <line x1="230" y1="812" x2="230" y2="766" class="edge-t" marker-end="url(#mt)"/>
+  <text x="244" y="792" class="elbl-t">15ms live video frames via UVC capture</text>
+
+  <line x1="572" y1="762" x2="572" y2="808" class="edge-b" marker-end="url(#mb)"/>
+  <text x="586" y="792" class="elbl-b">Drift verified → send physical touch</text>
+
+  <!-- ================= LAYER 04: PHYSICAL DEVICE ACCESS ================= -->
+  <rect x="44" y="812" width="800" height="94" rx="18" class="band"/>
+  <text x="68" y="838" class="kicker">04 · ZERO-ADB PHYSICAL DEVICE LAYER (STANDARD EXTERNAL TOUCHSCREEN, NO OS TREE)</text>
+
+  <g filter="url(#sh)">
+    <rect x="68" y="850" width="752" height="42" rx="11" class="card"/>
+  </g>
+  <text x="86" y="876"><tspan class="body-strong">Zero-ADB Hardware: </tspan><tspan class="body">200Hz USB HID touchscreen · 15ms HDMI-UVC capture · Pure-touch clipboard CJK (ADB also supported)</tspan></text>
+
+  <!-- ========================================================================= -->
+  <!-- RIGHT COLUMN: 2 CROSS-CUTTING SUPPORT PILLARS (x=892..1136, w=244)        -->
+  <!-- ========================================================================= -->
+
+  <!-- ================= SIDECAR TOP: KNOWLEDGE & REUSABLE MACROS ================= -->
+  <rect x="892" y="108" width="244" height="414" rx="18" class="band"/>
+  <text x="910" y="135" class="kicker">MEMORY &amp; SCRIPT REUSE</text>
+
+  <g filter="url(#sh)">
+    <rect x="908" y="152" width="212" height="352" rx="14" class="card"/>
+  </g>
+  <rect x="924" y="168" width="28" height="28" rx="7" fill="#F1F5F9" stroke="#CBD5E1"/>
+  <path d="M932 177h12M932 182h12M932 187h8" stroke="#475569" stroke-width="1.6" stroke-linecap="round"/>
+  <text x="960" y="187" class="h2">Roadbooks &amp; Macros</text>
+  <line x1="924" y1="208" x2="1104" y2="208" class="div-line"/>
+
+  <text x="924" y="234" class="h3">App Map &amp; User Tips</text>
+  <text x="924" y="256" class="body-sm">• Pin user habits &amp; preferences</text>
+  <text x="924" y="276" class="body-sm">• Hybrid BM25 + semantic lookup</text>
+  <text x="924" y="296" class="body-sm">• Script before seeing any image</text>
+  <line x1="924" y1="316" x2="1104" y2="316" class="div-line"/>
+
+  <text x="924" y="342" class="h3">Page Specs (On Demand)</text>
+  <text x="924" y="364" class="body-sm">• Key controls &amp; wait anchors</text>
+  <text x="924" y="384" class="body-sm">• Real-device gotchas captured</text>
+  <line x1="924" y1="404" x2="1104" y2="404" class="div-line"/>
+
+  <text x="924" y="430" class="h3">Glass-Box Macros</text>
+  <text x="924" y="452" class="body-sm">• Readable source, easy to adapt</text>
+  <text x="924" y="472" class="body-sm">• Auto-loaded inside sandbox</text>
+
+  <!-- Horizontal Connectors: Main Spine <-> Knowledge Sidecar -->
+  <line x1="848" y1="207" x2="888" y2="207" class="edge-s" marker-start="url(#ms)" marker-end="url(#ms)"/>
+  <text x="868" y="196" class="elbl-s" text-anchor="middle">Query</text>
+
+  <line x1="892" y1="416" x2="848" y2="416" class="edge-b" marker-end="url(#mb)"/>
+  <text x="870" y="405" class="elbl-b" text-anchor="middle">Mount</text>
+
+  <!-- ================= SIDECAR BOTTOM: OBSERVABILITY & REPLAY ================= -->
+  <rect x="892" y="576" width="244" height="330" rx="18" class="band"/>
+  <text x="910" y="603" class="kicker">BLACKBOX AUDIT &amp; REPLAY</text>
+
+  <g filter="url(#sh)">
+    <rect x="908" y="618" width="212" height="272" rx="14" class="card"/>
+  </g>
+  <text x="924" y="648" class="h2">Traces &amp; Auto-Digest</text>
+  <line x1="924" y1="665" x2="1104" y2="665" class="div-line"/>
+
+  <text x="924" y="694" class="h3">Full-Stack Run Ledger</text>
+  <text x="924" y="717" class="body-sm">• Latency &amp; cost per action</text>
+  <text x="924" y="739" class="body-sm">• Keyframes &amp; tap crosshairs</text>
+  <line x1="924" y1="764" x2="1104" y2="764" class="div-line"/>
+
+  <text x="924" y="793" class="h3">Out-of-Proc Compression</text>
+  <text x="924" y="816" class="body-sm">• 33×–289× transcript digest</text>
+  <text x="924" y="838" class="body-sm">• Fast debugging &amp; handover</text>
+  <text x="924" y="860" class="body-sm">• 100% auditable, zero blackbox</text>
+
+  <!-- Horizontal Connector: Main Spine -> Audit Sidecar -->
+  <line x1="844" y1="681" x2="888" y2="681" class="edge-dash" marker-end="url(#md)"/>
+  <text x="866" y="670" class="elbl-s" text-anchor="middle">Log</text>
+</svg>

@@ -83,26 +83,35 @@ def test_device_gate_cross_process_exclusion_and_crash_recovery(tmp_path: Path):
 
 
 def test_hal_isolation_zero_adb_outside_devices_adb():
-    """Architectural guard: ONLY `src/toco/devices/adb/` may invoke `adb` or import `subprocess`."""
+    """Architectural guard: ONLY `src/toco/devices/adb/` may invoke `adb`; subprocess outside adb is limited to local OCR."""
     src_root = REPO_ROOT / "src" / "toco"
     adb_dir = (src_root / "devices" / "adb").resolve()
+    allowed_non_adb_subprocess = {
+        (src_root / "tools" / "ocr_engine.py").resolve(),
+        (src_root / "tools" / "transcript_brief.py").resolve(),
+    }
 
     for py_file in sorted(src_root.rglob("*.py")):
         resolved = py_file.resolve()
         if adb_dir in resolved.parents:
             continue
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        text = py_file.read_text(encoding="utf-8")
+        tree = ast.parse(text, filename=str(py_file))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    assert alias.name != "subprocess", f"Forbidden subprocess import in {py_file}"
+                    if resolved not in allowed_non_adb_subprocess:
+                        assert alias.name != "subprocess", f"Forbidden subprocess import in {py_file}"
             elif isinstance(node, ast.ImportFrom):
-                assert node.module != "subprocess", f"Forbidden subprocess import in {py_file}"
+                if resolved not in allowed_non_adb_subprocess:
+                    assert node.module != "subprocess", f"Forbidden subprocess import in {py_file}"
                 # Upper layers outside runtime composition root must not even import toco.devices.adb
                 if resolved.name != "controller.py":
                     assert not (node.module or "").startswith("toco.devices.adb"), (
                         f"Upper layer {py_file} must depend on DeviceDriver HAL, not {node.module}"
                     )
+        if resolved in allowed_non_adb_subprocess:
+            assert '"adb"' not in text and "'adb'" not in text, f"OCR helper must never invoke adb: {py_file}"
 
 
 def test_antigravity_plugin_bundle_schema():
@@ -126,11 +135,13 @@ def test_antigravity_plugin_bundle_schema():
 
     mcp_cfg = json.loads((plugin_dir / "mcp_config.json").read_text(encoding="utf-8"))
     assert "toco-mobile" in mcp_cfg["mcpServers"]
-    assert mcp_cfg["mcpServers"]["toco-mobile"]["command"] == "uv"
+    cmd = mcp_cfg["mcpServers"]["toco-mobile"]["command"]
+    assert cmd == "uv" or cmd.endswith("python") or cmd.endswith("python3")
 
     skill_md = (plugin_dir / "skills" / "toco-android" / "SKILL.md").read_text(encoding="utf-8")
     assert skill_md.startswith("---\nname: toco-android\n")
 
-    agent_md = (plugin_dir / "agents" / "toco-operator.md").read_text(encoding="utf-8")
-    assert "subagent: true" in agent_md and "mainAgent: false" in agent_md
-    assert (plugin_dir / "rules" / "AGENTS.md").is_file()
+    for agent_name in ("toco-commander", "toco-operator", "toco-explorer"):
+        agent_md = (plugin_dir / "agents" / f"{agent_name}.md").read_text(encoding="utf-8")
+        assert f"name: {agent_name}" in agent_md
+        assert "subagent: true" in agent_md and "mainAgent: false" in agent_md

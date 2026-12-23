@@ -35,7 +35,7 @@ def _read_dotenv_value(path: Path, key: str) -> str | None:
 
 @dataclass(slots=True)
 class TocoSettings:
-    """Runtime settings for Toco M0."""
+    """Runtime settings for Toco v5.3."""
 
     repo_root: Path = field(default_factory=_detect_repo_root)
     data_dir: Path | None = None
@@ -52,9 +52,14 @@ class TocoSettings:
     bridge_endpoint: str = "http://192.168.1.100:8765"
     bridge_token_file: Path | None = None
 
-    decision_model: str = "gemini-decision-1"
+    decision_model: str = "gemini-decision-2"
     gemini_max_rpm: int = 120
 
+    ocr_backend: Literal["vision", "hybrid", "rapidocr"] = "vision"
+    ocr_idle_timeout_s: int = 60
+    ocr_upscale_threshold_px: int = 720
+
+    mcp_inline_image: bool = True
     mcp_image_max_edge: int = 1600
     mcp_image_format: Literal["webp", "jpeg", "png"] = "png"
     mcp_jpeg_quality: int = 92
@@ -129,6 +134,12 @@ class TocoSettings:
             except ValueError:
                 pass
 
+        env_inline = os.environ.get("TOCO_MCP_INLINE_IMAGE", "").strip().lower()
+        if env_inline in ("0", "false", "no", "off"):
+            self.mcp_inline_image = False
+        elif env_inline in ("1", "true", "yes", "on"):
+            self.mcp_inline_image = True
+
         env_img_fmt = os.environ.get("TOCO_MCP_IMAGE_FORMAT", "").strip().lower()
         if env_img_fmt in ("webp", "jpeg", "png"):
             self.mcp_image_format = env_img_fmt  # type: ignore[assignment]
@@ -140,6 +151,18 @@ class TocoSettings:
         env_img_bytes = os.environ.get("TOCO_MCP_IMAGE_MAX_BYTES", "").strip()
         if env_img_bytes.isdigit():
             self.mcp_image_max_bytes = max(0, int(env_img_bytes))
+
+        env_ocr = os.environ.get("TOCO_OCR_BACKEND", "").strip().lower()
+        if env_ocr in ("vision", "hybrid", "rapidocr"):
+            self.ocr_backend = env_ocr  # type: ignore[assignment]
+
+        env_ocr_idle = os.environ.get("TOCO_OCR_IDLE_TIMEOUT_S", "").strip()
+        if env_ocr_idle.isdigit():
+            self.ocr_idle_timeout_s = max(1, int(env_ocr_idle))
+
+        env_ocr_up = os.environ.get("TOCO_OCR_UPSCALE_THRESHOLD", "").strip()
+        if env_ocr_up.isdigit():
+            self.ocr_upscale_threshold_px = max(0, int(env_ocr_up))
 
     @property
     def db_path(self) -> Path:
@@ -166,7 +189,7 @@ class TocoSettings:
         local_env = self.repo_root / ".env.local"
         local_key = _read_dotenv_value(local_env, "GEMINI_API_KEY")
         if local_key:
-            return local_key, "file:toco/.env.local"
+            return local_key, f"file:{self.repo_root.name}/.env.local"
 
         if self.allow_sibling_dev_fallbacks:
             sibling = self.repo_root.parent / "benchmark" / "v3" / ".env.local"
@@ -174,6 +197,19 @@ class TocoSettings:
             if sib_key:
                 return sib_key, "file:../benchmark/v3/.env.local"
 
+        return None, "missing"
+
+    def resolve_gemini_fallback_api_key(self) -> tuple[str | None, str]:
+        """Resolve optional secondary Gemini API key for automatic 429 spillover via DecisionKeyPoolGateway."""
+        for env_name in ("GEMINI_API_KEY_FALLBACK", "GEMINI_PAID_API_KEY"):
+            val = os.environ.get(env_name, "").strip()
+            if val:
+                return val, f"env:{env_name}"
+        local_env = self.repo_root / ".env.local"
+        for key_name in ("GEMINI_API_KEY_FALLBACK", "GEMINI_PAID_API_KEY"):
+            val = _read_dotenv_value(local_env, key_name)
+            if val:
+                return val, f"file:{self.repo_root.name}/.env.local:{key_name}"
         return None, "missing"
 
     def resolve_bridge_token(self) -> tuple[str | None, str]:
@@ -185,12 +221,12 @@ class TocoSettings:
         local_env = self.repo_root / ".env.local"
         dotenv_tok = _read_dotenv_value(local_env, "TOCO_BRIDGE_TOKEN")
         if dotenv_tok:
-            return dotenv_tok, "file:toco/.env.local"
+            return dotenv_tok, f"file:{self.repo_root.name}/.env.local"
 
         candidates: list[tuple[Path, str]] = []
         if self.bridge_token_file is not None:
             candidates.append((self.bridge_token_file, "file:TOCO_BRIDGE_TOKEN_FILE"))
-        candidates.append((self.repo_root / ".private" / "bridge_token", "file:toco/.private/bridge_token"))
+        candidates.append((self.repo_root / ".private" / "bridge_token", f"file:{self.repo_root.name}/.private/bridge_token"))
         if self.allow_sibling_dev_fallbacks:
             candidates.append(
                 (
@@ -210,6 +246,7 @@ class TocoSettings:
     def to_public_dict(self) -> dict[str, object]:
         """Return safe non-secret config summary for diagnostics & logs."""
         _, key_src = self.resolve_gemini_api_key()
+        _, fb_src = self.resolve_gemini_fallback_api_key()
         _, tok_src = self.resolve_bridge_token()
         return {
             "repo_root": str(self.repo_root),
@@ -224,10 +261,15 @@ class TocoSettings:
             "decision_model": self.decision_model,
             "gemini_max_rpm": self.gemini_max_rpm,
             "gemini_api_key_source": key_src,
+            "gemini_fallback_api_key_source": fb_src,
             "bridge_token_source": tok_src,
             "max_session_steps": self.max_session_steps,
             "max_session_cost_usd": self.max_session_cost_usd,
+            "mcp_inline_image": self.mcp_inline_image,
             "mcp_image_format": self.mcp_image_format,
             "mcp_image_max_edge": self.mcp_image_max_edge,
             "mcp_image_max_bytes": self.mcp_image_max_bytes,
+            "ocr_backend": self.ocr_backend,
+            "ocr_idle_timeout_s": self.ocr_idle_timeout_s,
+            "ocr_upscale_threshold_px": self.ocr_upscale_threshold_px,
         }

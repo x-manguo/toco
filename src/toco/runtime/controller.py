@@ -1,4 +1,4 @@
-"""TocoRuntime: wires HAL, storage, Decision-1 gateway, budget/loop guards, and tools."""
+"""TocoRuntime: wires HAL, storage, Decision gateway, budget/loop guards, and tools."""
 from __future__ import annotations
 
 import atexit
@@ -13,16 +13,21 @@ from toco.core.types import ObservationSnapshot
 from toco.devices.adb.driver import AdbDriver
 from toco.devices.base import DeviceDriver, DeviceGate
 from toco.devices.bridge import ClipboardBridgeClient
-from toco.models.gateway import DecisionClient, GeminiDecisionsGateway
+from toco.models.gateway import DecisionClient, DecisionKeyPoolGateway, GeminiDecisionsGateway
 from toco.storage.db import RunStore
 from toco.storage.html_report import export_session_html_report
 from toco.storage.media import FrameCache, MediaStore
 from toco.tools.actions import ActionTools
-from toco.tools.hooks import NoopPreTapCheck, PreTapCheck
 from toco.tools.locate import Decision1LocatorBackend, LocatorRegistry
-from toco.tools.plan import PlanRunner
+from toco.tools.ocr_engine import (
+    configure_ocr_defaults,
+    get_ocr_status,
+    shutdown_all_ocr_backends,
+)
 from toco.tools.readonly import ReadonlyTools
 from toco.tools.recorder import RunRecorder
+from toco.tools.roadbook_v2 import RoadbookV2Manager
+from toco.tools.script_sandbox import ScriptOrchestrator
 from toco.tools.text_input import TextInputRegistry
 
 
@@ -35,11 +40,15 @@ class TocoRuntime:
         *,
         driver: DeviceDriver | None = None,
         decision_client: DecisionClient | None = None,
-        pre_tap_check: PreTapCheck | None = None,
+        pre_tap_check: Any | None = None,
         session_title: str = "toco_session",
     ):
         self.settings = settings or TocoSettings()
         self.settings.ensure_dirs()
+        configure_ocr_defaults(
+            idle_timeout_s=self.settings.ocr_idle_timeout_s,
+            upscale_threshold_px=self.settings.ocr_upscale_threshold_px,
+        )
 
         self.store = RunStore(self.settings.db_path)
         self.media = MediaStore(self.settings.media_dir)
@@ -72,6 +81,8 @@ class TocoRuntime:
                     serial=self.settings.adb_serial,
                     preferred_model=self.settings.adb_model,
                     bridge=bridge,
+                    uvc_device_index=self.settings.uvc_device_index,
+                    uvc_calib_file=self.settings.hardware_calib_file,
                 )
         else:
             self.driver = driver
@@ -79,11 +90,31 @@ class TocoRuntime:
 
         if decision_client is None:
             api_key, key_src = self.settings.resolve_gemini_api_key()
-            self.decision_client: DecisionClient = GeminiDecisionsGateway(
-                api_key,
-                key_source=key_src,
-                max_rpm=self.settings.gemini_max_rpm,
-            )
+            fb_key, fb_src = self.settings.resolve_gemini_fallback_api_key()
+            if api_key and fb_key and fb_key != api_key:
+                primary_gw = GeminiDecisionsGateway(
+                    api_key,
+                    key_source=key_src,
+                    max_rpm=self.settings.gemini_max_rpm,
+                )
+                fallback_gw = GeminiDecisionsGateway(
+                    fb_key,
+                    key_source=fb_src,
+                    max_rpm=self.settings.gemini_max_rpm,
+                )
+                self.decision_client: DecisionClient = DecisionKeyPoolGateway(primary_gw, fallback_gw)
+            elif not api_key and fb_key:
+                self.decision_client = GeminiDecisionsGateway(
+                    fb_key,
+                    key_source=fb_src,
+                    max_rpm=self.settings.gemini_max_rpm,
+                )
+            else:
+                self.decision_client = GeminiDecisionsGateway(
+                    api_key,
+                    key_source=key_src,
+                    max_rpm=self.settings.gemini_max_rpm,
+                )
         else:
             self.decision_client = decision_client
 
@@ -92,10 +123,17 @@ class TocoRuntime:
             metadata=self.settings.to_public_dict(),
         )
         self.recorder = RunRecorder(self.store, self.session_id, self.root_run_id)
-        self.supervisor = SubtaskSupervisor(media=self.media, store=self.store)
+        self.supervisor = SubtaskSupervisor(
+            media=self.media,
+            store=self.store,
+            decision_client=self.decision_client,
+            decision_model=self.settings.decision_model,
+            recorder=self.recorder,
+        )
 
         self.locators = LocatorRegistry(
-            Decision1LocatorBackend(self.decision_client, model=self.settings.decision_model)
+            Decision1LocatorBackend(self.decision_client, model=self.settings.decision_model),
+            ocr_backend_name=self.settings.ocr_backend,
         )
         self.text_inputs = TextInputRegistry()
         self._last_snapshot: ObservationSnapshot | None = None
@@ -110,7 +148,7 @@ class TocoRuntime:
             text_inputs=self.text_inputs,
             decision_client=self.decision_client,
             decision_model=self.settings.decision_model,
-            pre_tap_check=pre_tap_check or NoopPreTapCheck(),
+            pre_tap_check=pre_tap_check,
             on_snapshot=self._set_last_snapshot,
             on_action_fingerprint=self._check_loop_fingerprint,
             budget_check=self._check_budget,
@@ -130,16 +168,23 @@ class TocoRuntime:
             decision_model=self.settings.decision_model,
             frame_cache=self.frame_cache,
         )
-        self.planner = PlanRunner(
-            actions=self.actions,
-            readonly=self.readonly,
-            driver=self.driver,
-            gate=self.gate,
-            media=self.media,
-            recorder=self.recorder,
+        self.roadbook_v2 = RoadbookV2Manager(
+            kb_dir=self.settings.knowledge_base_dir,
+            traces_dir=self.settings.data_dir / "episode_traces",
             decision_client=self.decision_client,
             decision_model=self.settings.decision_model,
-            frame_cache=self.frame_cache,
+            recorder=self.recorder,
+        )
+        self.script_runner = ScriptOrchestrator(
+            driver=self.driver,
+            gate=self.gate,
+            decision_client=self.decision_client,
+            media=self.media,
+            recorder=self.recorder,
+            actions=self.actions,
+            decision_model=self.settings.decision_model,
+            ocr_backend=self.settings.ocr_backend,
+            macro_loader=self.roadbook_v2.load_all_macros,
         )
 
     def _set_last_snapshot(self, snap: ObservationSnapshot) -> None:
@@ -184,23 +229,32 @@ class TocoRuntime:
         config_info = self.settings.to_public_dict()
         device_health = self.driver.check_health()
 
+        fb_source = config_info.get("gemini_fallback_api_key_source", "missing")
         gemini_health: dict[str, Any] = {
-            "configured": config_info["gemini_api_key_source"] != "missing",
+            "configured": (config_info["gemini_api_key_source"] != "missing") or (fb_source != "missing"),
             "key_source": config_info["gemini_api_key_source"],
+            "fallback_configured": fb_source != "missing",
+            "fallback_key_source": fb_source,
             "model": self.settings.decision_model,
         }
         if probe_gemini:
-            gemini_health["live_probe"] = self.decision_client.health_probe()
+            try:
+                gemini_health["live_probe"] = self.decision_client.health_probe(
+                    model=self.settings.decision_model
+                )
+            except TypeError:
+                gemini_health["live_probe"] = self.decision_client.health_probe()
 
-        kb_shipped = (
-            sorted(p.name for p in (self.settings.knowledge_base_dir / "shipped").glob("*.md"))
-            if (self.settings.knowledge_base_dir / "shipped").is_dir()
+        apps_dir = self.settings.knowledge_base_dir / "apps"
+        kb_apps = (
+            sorted(p.name for p in apps_dir.iterdir() if p.is_dir() and not p.name.startswith("."))
+            if apps_dir.is_dir()
             else []
         )
         ok_core = bool(device_health.get("adb_ok", device_health.get("ok", False))) and bool(
             gemini_health["configured"]
         )
-        return {
+        out: dict[str, Any] = {
             "ok": ok_core,
             "session_id": self.session_id,
             "root_run_id": self.root_run_id,
@@ -208,12 +262,16 @@ class TocoRuntime:
             "device": device_health,
             "gemini": gemini_health,
             "locators": self.locators.available_backends(),
+            "ocr": get_ocr_status(self.settings.ocr_backend),
             "text_input_methods": self.text_inputs.available_methods(),
-            "pre_tap_check": self.actions.pre_tap_check.name,
-            "knowledge_base_shipped": kb_shipped,
+            "knowledge_base_apps": kb_apps,
+            "device_macros_exists": (self.settings.knowledge_base_dir / "device_macros.py").is_file(),
             "db_path": str(self.settings.db_path),
             "media_dir": str(self.settings.media_dir),
         }
+        if self.actions.pre_tap_check is not None:
+            out["pre_tap_check"] = getattr(self.actions.pre_tap_check, "name", "custom")
+        return out
 
     def export_report(self, output_path: Path, *, session_id: str | None = None) -> Path:
         return export_session_html_report(
@@ -253,5 +311,13 @@ class TocoRuntime:
                 pass
 
     def close(self) -> None:
+        try:
+            self.store.close_session(self.session_id)
+        except Exception:
+            pass
+        try:
+            shutdown_all_ocr_backends()
+        except Exception:
+            pass
         self._safe_close_driver()
         self.store.close()

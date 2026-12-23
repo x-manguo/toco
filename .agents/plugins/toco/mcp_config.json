@@ -1,20 +1,24 @@
 {
   "mcpServers": {
     "toco-mobile": {
-      "command": "uv",
+      "command": "/path/to/toco/.venv/bin/python",
       "args": [
-        "--directory",
-        "/path/to/toco",
-        "run",
-        "--extra",
-        "hardware",
-        "toco-mcp"
+        "-m",
+        "toco.hosts.mcp_server"
       ],
       "env": {
         "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-        "TOCO_DRIVER": "hardware",
+        "PYTHONPATH": "/path/to/toco/src",
+        "TOCO_ROOT": "/path/to/toco",
+        "TOCO_DRIVER": "adb",
+        "TOCO_ADB_SERIAL": "",
         "TOCO_UVC_DEVICE_INDEX": "0",
-        "TOCO_MAX_SESSION_STEPS": "0"
+        "TOCO_BRIDGE_ENDPOINT": "http://192.168.1.100:8765",
+        "TOCO_DECISION_MODEL": "gemini-decision-2",
+        "TOCO_OCR_BACKEND": "hybrid",
+        "TOCO_OCR_IDLE_TIMEOUT_S": "60",
+        "TOCO_MAX_SESSION_STEPS": "0",
+        "TOCO_MCP_INLINE_IMAGE": "0"
       }
     }
   }

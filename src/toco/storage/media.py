@@ -4,7 +4,9 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import json
 import math
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -44,7 +46,10 @@ class FrameCache:
             self._image = image
             self._snapshot = snapshot
 
-    def get_if_fresh(self, *, max_age_ms: int | None = None) -> tuple[Image.Image, Any] | None:
+    def get_if_fresh_with_ts(
+        self, *, max_age_ms: int | None = None
+    ) -> tuple[Image.Image, Any, float] | None:
+        """Atomically return `(image, snapshot, cached_monotonic_ts)` if within TTL."""
         limit = self.ttl_ms if max_age_ms is None else max(0, int(max_age_ms))
         if limit <= 0:
             return None
@@ -52,8 +57,14 @@ class FrameCache:
             if self._image is None or self._snapshot is None:
                 return None
             if (time.monotonic() - self._ts) * 1000.0 <= float(limit):
-                return self._image, self._snapshot
+                return self._image, self._snapshot, float(self._ts)
             return None
+
+    def get_if_fresh(self, *, max_age_ms: int | None = None) -> tuple[Image.Image, Any] | None:
+        res = self.get_if_fresh_with_ts(max_age_ms=max_age_ms)
+        if res is None:
+            return None
+        return res[0], res[1]
 
     def invalidate(self) -> None:
         with self._lock:
@@ -71,6 +82,52 @@ class MediaStore:
         self._crop_lock = threading.Lock()
         self._crop_registry: dict[str, dict[str, Any]] = {}
 
+    def _crop_meta_path(self, crop_id: str) -> Path:
+        if "/" in crop_id or "\\" in crop_id or ".." in crop_id:
+            raise TocoValidationError(f"Invalid coord_frame: {crop_id!r}")
+        return self.media_dir / f"{crop_id}.crop.json"
+
+    def _load_crop_meta_unlocked(self, crop_id: str) -> dict[str, Any] | None:
+        m = self._crop_registry.get(crop_id)
+        if m is not None:
+            return dict(m)
+        try:
+            sidecar = self._crop_meta_path(crop_id)
+        except TocoValidationError:
+            return None
+        if not sidecar.is_file():
+            return None
+        try:
+            parsed = json.loads(sidecar.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict) and isinstance(parsed.get("full_box_norm"), list) and len(parsed["full_box_norm"]) == 4:
+                rs = parsed.get("root_size")
+                if isinstance(rs, list) and len(rs) == 2:
+                    parsed["root_size"] = (int(rs[0]), int(rs[1]))
+                self._crop_registry[crop_id] = parsed
+                return dict(parsed)
+        except Exception:
+            return None
+        return None
+
+    def _persist_crop_meta(self, crop_id: str, meta: dict[str, Any]) -> None:
+        sidecar = self._crop_meta_path(crop_id)
+        payload = json.dumps(
+            {
+                **meta,
+                "root_size": [int(meta["root_size"][0]), int(meta["root_size"][1])],
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(prefix=".crop_", suffix=".tmp", dir=str(self.media_dir))
+        tmp_path = Path(tmp_name)
+        try:
+            os.close(fd)
+            tmp_path.write_bytes(payload)
+            tmp_path.replace(sidecar)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
     def register_crop(
         self,
         crop_id: str,
@@ -79,12 +136,12 @@ class MediaStore:
         box_norm: list[float],
         source_size: tuple[int, int],
     ) -> dict[str, Any]:
-        """Register a crop_zoom artifact's exact full-screen [0..1000] bounds (supports chained zooms)."""
+        """Register a crop_zoom artifact's exact full-screen [0..1000] bounds (supports chained & cross-process zooms)."""
         if len(box_norm) != 4:
             raise TocoValidationError("box_norm must contain 4 numbers [x0, y0, x1, y1]")
         sx0, sy0, sx1, sy1 = (float(box_norm[0]), float(box_norm[1]), float(box_norm[2]), float(box_norm[3]))
         with self._crop_lock:
-            parent = self._crop_registry.get(source_media_id)
+            parent = self._load_crop_meta_unlocked(source_media_id)
             if parent is not None:
                 px0, py0, px1, py1 = parent["full_box_norm"]
                 pw = px1 - px0
@@ -109,12 +166,12 @@ class MediaStore:
                 "depth": depth,
             }
             self._crop_registry[crop_id] = meta
+            self._persist_crop_meta(crop_id, meta)
             return dict(meta)
 
     def get_crop_meta(self, crop_id: str) -> dict[str, Any] | None:
         with self._crop_lock:
-            m = self._crop_registry.get(crop_id)
-            return dict(m) if m is not None else None
+            return self._load_crop_meta_unlocked(crop_id)
 
     def map_crop_point_to_full_norm(
         self,
@@ -155,9 +212,15 @@ class MediaStore:
         media_id = f"{safe_tag}_{sha[:16]}"
         path = self.media_dir / f"{media_id}.png"
         if not path.exists():
-            tmp = self.media_dir / f".{media_id}.tmp"
-            tmp.write_bytes(raw)
-            tmp.replace(path)
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{media_id}_", suffix=".tmp", dir=str(self.media_dir))
+            tmp = Path(tmp_name)
+            try:
+                os.close(fd)
+                tmp.write_bytes(raw)
+                tmp.replace(path)
+            except Exception:
+                tmp.unlink(missing_ok=True)
+                raise
         return media_id, path, sha
 
     def get_path(self, media_id: str) -> Path:
@@ -219,9 +282,8 @@ class MediaStore:
 
             os.close(tmp_fd)
             encoder = ""
-            # Prefer standard mp4v (universally supported by OpenCV wheels on macOS & Linux + Gemini API);
-            # keep avc1 as fallback if a build lacks mp4v.
-            for fourcc_name in ("mp4v", "avc1"):
+            # Prefer H.264 (avc1) when available on the platform, falling back to universal MPEG-4 (mp4v).
+            for fourcc_name in ("avc1", "mp4v"):
                 writer = cv2.VideoWriter(
                     str(tmp_path), cv2.VideoWriter_fourcc(*fourcc_name), eff_fps, (vw, vh)
                 )
@@ -289,7 +351,7 @@ class MediaStore:
 
         When `max_bytes > 0` (e.g. `9600` to stay safely under host 10 KB inline cutoff), adaptively
         searches `(edge, quality)` to preserve maximum text legibility within the byte budget while
-        keeping the full lossless PNG untouched on disk for Decision-1 and `crop_zoom`.
+        keeping the full lossless PNG untouched on disk for the Decision model and `crop_zoom`.
         """
         im = self.load_image(media_id)
         eff_fmt: Literal["webp", "jpeg", "png"] = fmt
@@ -307,12 +369,13 @@ class MediaStore:
                 )
             return src
 
-        def _encode_bytes(img: Image.Image, quality: int) -> tuple[bytes, str]:
+        def _encode_bytes(img: Image.Image, quality: int, fmt_override: str | None = None) -> tuple[bytes, str]:
             buf = io.BytesIO()
-            if eff_fmt == "png":
+            f = fmt_override or eff_fmt
+            if f == "png":
                 img.save(buf, format="PNG")
                 return buf.getvalue(), "image/png"
-            if eff_fmt == "webp":
+            if f == "webp":
                 img.save(buf, format="WEBP", quality=quality, method=4)
                 return buf.getvalue(), "image/webp"
             img.save(buf, format="JPEG", quality=quality, optimize=True)
@@ -320,8 +383,13 @@ class MediaStore:
 
         base_img = _resize(im, max_edge)
         raw, mime = _encode_bytes(base_img, jpeg_quality)
-        if max_bytes <= 0 or eff_fmt == "png" or len(raw) <= max_bytes:
+        if max_bytes <= 0 or len(raw) <= max_bytes:
             return base64.b64encode(raw).decode("ascii"), mime
+        if eff_fmt == "png":
+            eff_fmt = "webp" if features.check("webp") else "jpeg"
+            raw, mime = _encode_bytes(base_img, jpeg_quality)
+            if len(raw) <= max_bytes:
+                return base64.b64encode(raw).decode("ascii"), mime
 
         # Adaptive text-first ladder: prefer higher resolution before dropping quality too low
         longest_src = max(base_img.size)

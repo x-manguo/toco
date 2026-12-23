@@ -95,6 +95,7 @@ class UvcFrameGrabber:
         if self._thread is not None:
             self._thread.join(timeout=1.5)
             self._thread = None
+        self.stop_recording()
         if self._cap is not None:
             try:
                 self._cap.release()

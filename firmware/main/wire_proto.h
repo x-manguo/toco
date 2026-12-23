@@ -14,8 +14,14 @@
 typedef enum {
     TOCO_MSG_HELLO           = 0x01,
     TOCO_MSG_STATUS          = 0x02,
+    TOCO_MSG_GET_PROFILE     = 0x03,
+    TOCO_MSG_SET_PROFILE     = 0x04,
     TOCO_MSG_TOUCH_STREAM    = 0x10,
     TOCO_MSG_TOUCH_KEEPALIVE = 0x11,
+    TOCO_MSG_USB_WAKE        = 0x12,
+    TOCO_MSG_USB_ACTION      = 0x13,
+    TOCO_MSG_USB_MOUSE       = 0x14,
+    TOCO_MSG_USB_KEY_COMBO   = 0x15,
     TOCO_MSG_KEY_SEQ         = 0x20,
     TOCO_MSG_BLE_CTRL        = 0x21,
     TOCO_MSG_ABORT           = 0x30,
@@ -23,10 +29,36 @@ typedef enum {
     TOCO_MSG_ACK             = 0x80,
     TOCO_MSG_HELLO_ACK       = 0x81,
     TOCO_MSG_STATUS_RSP      = 0x82,
+    TOCO_MSG_PROFILE_RSP     = 0x83,
     TOCO_MSG_DONE            = 0x88,
     TOCO_MSG_ERR             = 0x8E,
     TOCO_MSG_EVENT           = 0x8F,
 } toco_msg_type_t;
+
+typedef enum {
+    TOCO_OS_PROFILE_ANDROID = 0,
+    TOCO_OS_PROFILE_IOS     = 1,
+} toco_os_profile_t;
+
+typedef enum {
+    TOCO_USB_ACT_WAKE       = 1,
+    TOCO_USB_ACT_SLEEP      = 2,
+    TOCO_USB_ACT_HOME       = 3,
+    TOCO_USB_ACT_BACK       = 4,
+    TOCO_USB_ACT_VOL_UP     = 5,
+    TOCO_USB_ACT_VOL_DOWN   = 6,
+    TOCO_USB_ACT_POWER_MENU = 7,
+    TOCO_USB_ACT_MENU       = 8,
+} toco_usb_action_t;
+
+typedef enum {
+    TOCO_MOUSE_OP_RESET  = 1,
+    TOCO_MOUSE_OP_MOVE   = 2,
+    TOCO_MOUSE_OP_CLICK  = 3,
+    TOCO_MOUSE_OP_SCROLL = 4,
+    TOCO_MOUSE_OP_DRAG   = 5,
+    TOCO_MOUSE_OP_BUTTON = 6,
+} toco_mouse_op_t;
 
 typedef enum {
     TOCO_ERR_CRC_BAD           = 1,
@@ -45,6 +77,8 @@ typedef enum {
     TOCO_EVT_USB_UNMOUNTED     = 4,
     TOCO_EVT_BLE_CONNECTED     = 5,
     TOCO_EVT_BLE_DISCONNECTED  = 6,
+    TOCO_EVT_USB_SUSPENDED     = 7,
+    TOCO_EVT_USB_RESUMED       = 8,
 } toco_event_code_t;
 
 typedef enum {
@@ -102,6 +136,10 @@ int toco_wire_unpack(
 
 static inline uint16_t toco_rd_u16_le(const uint8_t *p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static inline int16_t toco_rd_i16_le(const uint8_t *p) {
+    return (int16_t)toco_rd_u16_le(p);
 }
 
 static inline void toco_wr_u16_le(uint8_t *p, uint16_t v) {

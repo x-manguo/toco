@@ -306,6 +306,10 @@ void touch_player_init(void) {
 }
 
 void touch_player_handle_stream(uint16_t seq, const uint8_t *payload, uint16_t payload_len) {
+    if (usb_hid_get_profile() != TOCO_OS_PROFILE_ANDROID) {
+        uart_send_err(seq, TOCO_ERR_UNSUPPORTED, TOCO_MSG_TOUCH_STREAM);
+        return;
+    }
     if (!usb_touch_hid_is_mounted()) {
         uart_send_err(seq, TOCO_ERR_USB_NOT_MOUNTED, 0);
         return;

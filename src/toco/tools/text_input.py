@@ -1,14 +1,9 @@
-"""Pluggable text input strategies with explicit model-controlled `method` switch.
+"""Pure-touch clipboard text input strategy powered by LAN clipboard bridge + soft keyboard suggestion pill.
 
-Backed by `docs/09-输入法剪贴板刷新实测.md`:
-- `gboard_chip` (also default for `clipboard`): LAN HTTP write -> wait for Gboard suggestion strip
-  refresh (~350ms, above 267ms empirical max) -> Decision-1 visual locate centered Gboard toolbar
-  clipboard pill (guarding against Android's far-left floating clipboard bubble) -> pure touch tap.
-- `clipboard_ctrl_v`: LAN HTTP write -> ACK -> ADB `Ctrl+V` / `KEYCODE_PASTE` (works even when soft
-  keyboard is hidden or non-Gboard IME is active).
-- `typing`: reserved interface for simulated keystroke / HID typing (not enabled in M0).
-
-Tools NEVER silently switch strategies behind the agent's back.
+- `gboard_chip` (also default for `clipboard`): LAN HTTP write -> wait for soft keyboard suggestion strip
+  refresh (~350ms, above 267ms empirical max) -> Decision visual locate centered toolbar clipboard pill
+  (guarding against Android's far-left floating clipboard bubble) -> pure touch tap.
+- `clipboard_ctrl_v`: internal legacy fallback for emulator benchmarks only (not exposed on MCP).
 """
 from __future__ import annotations
 
@@ -22,13 +17,13 @@ from PIL import Image, ImageChops
 from toco.core.coords import norm_box_to_pixel, norm_to_pixel, pixel_to_norm
 from toco.core.types import A3Spec, Locator, NotImplementedStrategyError, TocoValidationError
 from toco.devices.base import DeviceDriver
-from toco.models.gateway import DECISION1_INPUT_PRICE_PER_MILLION, DecisionClient
+from toco.models.gateway import DECISION_INPUT_PRICE_PER_MILLION, DecisionClient
 from toco.storage.media import MediaStore
 from toco.tools.judge import draw_crosshair_marker
 from toco.tools.locate import LocatorRegistry, _parse_noul, img_part
 from toco.tools.recorder import RunRecorder
 
-TextInputMethod = Literal["gboard_chip", "clipboard_ctrl_v", "clipboard", "typing"]
+TextInputMethod = Literal["pure_touch_clipboard_chip", "gboard_chip", "clipboard_ctrl_v", "clipboard", "typing"]
 
 
 def format_gboard_chip_preview(text: str, *, max_chars: int = 12) -> str:
@@ -41,25 +36,24 @@ def format_gboard_chip_preview(text: str, *, max_chars: int = 12) -> str:
 
 
 def build_gboard_chip_locator(text: str) -> Locator:
-    """Build a high-precision A3 visual locator targeting Gboard's centered top clipboard pill."""
+    """Build a high-precision A3 visual locator targeting the soft keyboard's centered top clipboard pill."""
     preview = format_gboard_chip_preview(text)
     if preview:
         va = (
-            f"Gboard 输入法键盘顶部工具栏正中央的圆角胶囊建议条，"
+            f"软键盘顶部建议工具栏居中位置的圆角剪贴板建议胶囊按钮，"
             f"左侧带剪贴板小图标并显示刚复制的文本「{preview}」"
         )
     else:
-        va = "Gboard 输入法键盘顶部工具栏正中央带剪贴板小图标的圆角胶囊建议条"
+        va = "软键盘顶部建议工具栏居中位置带剪贴板小图标的圆角剪贴板建议胶囊按钮"
     return Locator(
         kind="vision",
         a3=A3Spec(
             visual_appearance=va,
             relative_anchor=(
-                "位于屏幕下半部软键盘第一排字母键（q w e r t y u i o p）正上方、"
-                "工具栏左侧四格菜单图标与右侧麦克风图标之间的正中央"
-                "（注意：不是键盘上方最左侧悬浮的浅灰紫色系统剪贴板小气泡）"
+                "位于屏幕下半部软键盘第一排按键正上方的建议工具栏中央区域"
+                "（注意：不是键盘上方最左侧悬浮的系统剪贴板小气泡，也不是下方普通按键）"
             ),
-            click_target_hint="Gboard 顶部工具栏正中央剪贴板建议胶囊按钮中心",
+            click_target_hint="软键盘顶部工具栏居中剪贴板建议胶囊按钮中心",
         ),
     )
 
@@ -162,10 +156,10 @@ def verify_gboard_chip_candidate(
     tier_label: str,
     media: MediaStore | None = None,
     recorder: RunRecorder | None = None,
-    model: str = "gemini-decision-1",
+    model: str = "gemini-decision-2",
     threshold: float = 0.65,
 ) -> dict[str, Any]:
-    """Single ultra-fast (~200ms) cropped Decision-1 check confirming a candidate sits on the Gboard pill."""
+    """Single ultra-fast (~200ms) cropped Decision check confirming a candidate sits on the clipboard pill."""
     nx, ny = float(point_norm[0]), float(point_norm[1])
     px, py = norm_to_pixel(nx, ny, frame.size)
     strip_norm = [
@@ -194,14 +188,14 @@ def verify_gboard_chip_candidate(
     if preview:
         question = (
             f"图中洋红色空心十字准星的黄色圆心标出了待点击位置。"
-            f"请严格判断：该黄色圆心是否准确落在 Gboard 键盘顶部工具栏居中显示刚复制文本「{preview}」的圆角剪贴板建议胶囊按钮内部"
-            f"（注意：不是最左侧悬浮的系统剪贴板小气泡，也不是下方普通字母键）？"
+            f"请严格判断：该黄色圆心是否准确落在软键盘顶部建议工具栏居中显示刚复制文本「{preview}」的圆角剪贴板建议胶囊按钮内部"
+            f"（注意：不是最左侧悬浮的系统剪贴板小气泡，也不是下方普通按键）？"
         )
     else:
         question = (
             "图中洋红色空心十字准星的黄色圆心标出了待点击位置。"
-            "请严格判断：该黄色圆心是否准确落在 Gboard 键盘顶部工具栏居中带剪贴板图标的圆角建议胶囊按钮内部"
-            "（不是最左侧悬浮气泡，也不是普通字母键）？"
+            "请严格判断：该黄色圆心是否准确落在软键盘顶部建议工具栏居中带剪贴板图标的圆角建议胶囊按钮内部"
+            "（不是最左侧悬浮气泡，也不是普通按键）？"
         )
 
     def _exec() -> dict[str, Any]:
@@ -215,7 +209,7 @@ def verify_gboard_chip_candidate(
         api_ok = bool(res.get("api_ok"))
         in_tok = int((res.get("response") or {}).get("usage", {}).get("total_input_tokens", 0)) if api_ok else 0
         lat = float(res.get("latency_ms", 0.0))
-        cost = in_tok * DECISION1_INPUT_PRICE_PER_MILLION / 1_000_000.0
+        cost = in_tok * DECISION_INPUT_PRICE_PER_MILLION / 1_000_000.0
         if recorder is not None:
             recorder.record_model_call(
                 model=model,
@@ -251,7 +245,7 @@ def verify_gboard_chip_candidate(
     ) as sp:
         out = _exec()
         sp.status = "ok" if out["verified"] else ("error" if not out["api_ok"] else "not_found")
-        sp.summary = f"Gboard {tier_label} {'命中' if out['verified'] else '未命中'} (score={out['score']})"
+        sp.summary = f"软键盘建议条 {tier_label} {'命中' if out['verified'] else '未命中'} (score={out['score']})"
         sp.output = out
         if mark_id:
             sp.artifacts = {"verify_mark_id": mark_id}
@@ -265,7 +259,7 @@ class TextInputContext:
     media: MediaStore | None = None
     recorder: RunRecorder | None = None
     decision_client: DecisionClient | None = None
-    decision_model: str = "gemini-decision-1"
+    decision_model: str = "gemini-decision-2"
     pre_clipboard_frame: Image.Image | None = None
 
 
@@ -293,6 +287,59 @@ class TextInputStrategy(Protocol):
     ) -> TextInputOutcome: ...
 
 
+def detect_clipboard_paste_effect(
+    before_tap: Image.Image,
+    after_tap: Image.Image,
+    chip_point_norm: list[float],
+    *,
+    pixel_threshold: int = 28,
+) -> dict[str, Any]:
+    """Compare pre-tap vs post-tap frames to detect silent empty pastes (e.g. defocused EditText).
+
+    Only flags `suspected_empty_paste=True` when the keyboard toolbar around `chip_point_norm`
+    genuinely reacted to the tap (e.g. chip dismissed / switched to Undo, `toolbar_changed_ratio >= 0.015`)
+    WHILE the upper input region strictly above the keyboard toolbar saw almost zero pixel change
+    (`upper_changed_px < 12` and `upper_changed_ratio < 0.0004`). Static mocked frames in unit tests
+    have `toolbar_changed_ratio == 0.0`, so they are never false-flagged.
+    """
+    if before_tap.size != after_tap.size:
+        return {"checked": False, "suspected_empty_paste": False}
+    w, h = before_tap.size
+    if w < 100 or h < 100:
+        return {"checked": False, "suspected_empty_paste": False}
+
+    nx, ny = float(chip_point_norm[0]), float(chip_point_norm[1])
+    # 1. Keyboard toolbar zone centered on chip_point_norm
+    tb_box = norm_box_to_pixel(
+        [max(0.0, nx - 260.0), max(0.0, ny - 45.0), min(1000.0, nx + 260.0), min(1000.0, ny + 45.0)],
+        (w, h),
+    )
+    # 2. Upper app content / input area strictly above the keyboard toolbar (skip top status bar y<60)
+    upper_y1_norm = max(160.0, ny - 75.0)
+    up_box = norm_box_to_pixel([20.0, 60.0, 980.0, upper_y1_norm], (w, h))
+
+    def _diff_stats(box: tuple[int, int, int, int]) -> tuple[int, float]:
+        a = before_tap.crop(box).convert("RGB")
+        b = after_tap.crop(box).convert("RGB")
+        diff = ImageChops.difference(a, b)
+        raw = diff.get_flattened_data() if hasattr(diff, "get_flattened_data") else diff.getdata()
+        changed = sum(1 for px in raw if max(px) > pixel_threshold)
+        total = max(1, (box[2] - box[0]) * (box[3] - box[1]))
+        return changed, changed / float(total)
+
+    tb_px, tb_ratio = _diff_stats(tb_box)
+    up_px, up_ratio = _diff_stats(up_box)
+    suspected = bool(tb_ratio >= 0.015 and up_px < 12 and up_ratio < 0.0004)
+    return {
+        "checked": True,
+        "toolbar_changed_px": tb_px,
+        "toolbar_changed_ratio": round(tb_ratio, 5),
+        "upper_changed_px": up_px,
+        "upper_changed_ratio": round(up_ratio, 6),
+        "suspected_empty_paste": suspected,
+    }
+
+
 class GboardChipStrategy:
     """Pure-touch clipboard paste via Gboard's dynamically refreshed top suggestion pill.
 
@@ -311,11 +358,13 @@ class GboardChipStrategy:
         retry_wait_s: float = 0.30,
         max_locate_attempts: int = 2,
         fast_verify_threshold: float = 0.65,
+        verify_paste_effect: bool = True,
     ):
         self.refresh_wait_s = max(0.0, float(refresh_wait_s))
         self.retry_wait_s = max(0.0, float(retry_wait_s))
         self.max_locate_attempts = max(1, int(max_locate_attempts))
         self.fast_verify_threshold = float(fast_verify_threshold)
+        self.verify_paste_effect = bool(verify_paste_effect)
         self._cache_lock = threading.Lock()
         # Zero-hardcode session-level anchor cache keyed by screen orientation ("portrait" | "landscape")
         self._cached_anchors: dict[str, list[float]] = {}
@@ -329,6 +378,10 @@ class GboardChipStrategy:
         with self._cache_lock:
             self._cached_anchors[orientation] = [round(float(point_norm[0]), 1), round(float(point_norm[1]), 1)]
 
+    def clear_cached_anchor(self, orientation: str) -> None:
+        with self._cache_lock:
+            self._cached_anchors.pop(orientation, None)
+
     def clear_cached_anchors(self) -> None:
         with self._cache_lock:
             self._cached_anchors.clear()
@@ -341,7 +394,37 @@ class GboardChipStrategy:
         clear_first: bool = False,
         press_enter: bool = False,
     ) -> TextInputOutcome:
+        # Ensure LAN clipboard bridge is alive BEFORE verifying IME so auto-start cannot collapse IME/dialogs
+        bridge_restarted = False
+        if hasattr(ctx.driver, "ensure_bridge_ready"):
+            try:
+                br = ctx.driver.ensure_bridge_ready(return_to_previous=True, wait_timeout_s=4.0)
+                bridge_restarted = bool(isinstance(br, dict) and br.get("restarted"))
+            except Exception:
+                pass
         ime_visible = ctx.driver.is_ime_visible()
+        if ime_visible is False:
+            return TextInputOutcome(
+                ok=False,
+                status="not_found",
+                method=self.name,
+                error_code="ime_not_visible",
+                summary=(
+                    "检测到软键盘未展开（ime_visible=False），无法通过软键盘顶部剪贴板建议条粘贴上屏。"
+                    "请先点击聚焦输入框确认软键盘已弹出后再调用 type_text。"
+                ),
+                data={
+                    "method": self.name,
+                    "preview": format_gboard_chip_preview(text),
+                    "length": len(text),
+                    "ime_visible": False,
+                    "bridge_restarted": bridge_restarted,
+                    "locate_attempts": [],
+                    "locate_cost_usd": 0.0,
+                },
+            )
+        # If bridge restarted right above, stale pre_clipboard_frame is invalidated so Tier-2 won't diff across apps
+        pre_clip_frame = None if bridge_restarted else ctx.pre_clipboard_frame
         ack = ctx.driver.set_clipboard(text)
 
         if clear_first:
@@ -369,7 +452,8 @@ class GboardChipStrategy:
 
         tried_cached_norm: list[float] | None = None
 
-        # Tier 1: Zero-hardcode session hot-anchor + single ultra-fast (~200ms) local Decision-1 verify
+        # Tier 1: Zero-hardcode session hot-anchor + single ultra-fast (~200ms) local Decision verify
+        chip_frame: Image.Image = first_frame
         cached_norm = self.get_cached_anchor(orient)
         if ctx.decision_client is not None and cached_norm is not None:
             tried_cached_norm = cached_norm
@@ -403,10 +487,55 @@ class GboardChipStrategy:
                 chosen_norm = v1["point_norm"]
                 chosen_conf = v1.get("score")
                 strategy_tier = "cached_anchor_verify"
+                chip_frame = first_frame
+            elif v1.get("api_ok"):
+                # Slow clipboard refresh guard: if retry_wait_s > 0, wait once and re-verify before evicting cache
+                # so a momentary keyboard toolbar refresh lag (e.g. Android floating clipboard toast) does not
+                # destroy a valid cached anchor.
+                reverified = False
+                if self.retry_wait_s > 0:
+                    time.sleep(min(0.35, self.retry_wait_s))
+                    retry_frame = ctx.driver.screenshot()
+                    first_frame = retry_frame
+                    v1b = verify_gboard_chip_candidate(
+                        ctx.decision_client,
+                        retry_frame,
+                        cached_norm,
+                        preview,
+                        tier_label="cached_anchor_reverify",
+                        media=ctx.media,
+                        recorder=ctx.recorder,
+                        model=ctx.decision_model,
+                        threshold=self.fast_verify_threshold,
+                    )
+                    locate_cost += float(v1b.get("cost_usd", 0.0))
+                    if v1b.get("marked_media_id"):
+                        artifacts["gboard_fast_reverify_id"] = v1b["marked_media_id"]
+                    attempts_trace.append(
+                        {
+                            "attempt": 0,
+                            "tier": "cached_anchor_reverify",
+                            "found": bool(v1b.get("verified")),
+                            "point_norm": v1b.get("point_norm"),
+                            "point_px": v1b.get("point_px"),
+                            "confidence": v1b.get("score"),
+                            "valid_gboard_toolbar_zone": bool(v1b.get("verified")),
+                        }
+                    )
+                    if v1b.get("verified") and v1b.get("point_px") is not None:
+                        chosen_px = v1b["point_px"]
+                        chosen_norm = v1b["point_norm"]
+                        chosen_conf = v1b.get("score")
+                        strategy_tier = "cached_anchor_reverify"
+                        chip_frame = retry_frame
+                        reverified = True
+                if not reverified:
+                    # Evict stale cached anchor so subsequent calls don't repeat a guaranteed-miss API round-trip
+                    self.clear_cached_anchor(orient)
 
         # Tier 2: Pre/post clipboard frame-diff candidate + single fast local verify (works on cold start & new heights!)
-        if chosen_px is None and ctx.decision_client is not None and ctx.pre_clipboard_frame is not None:
-            diff_norm = find_clipboard_diff_candidate(ctx.pre_clipboard_frame, first_frame)
+        if chosen_px is None and ctx.decision_client is not None and pre_clip_frame is not None:
+            diff_norm = find_clipboard_diff_candidate(pre_clip_frame, first_frame)
             if diff_norm is not None:
                 same_as_failed_cache = (
                     tried_cached_norm is not None
@@ -444,6 +573,7 @@ class GboardChipStrategy:
                         chosen_norm = v2["point_norm"]
                         chosen_conf = v2.get("score")
                         strategy_tier = "clipboard_diff_verify"
+                        chip_frame = first_frame
                         self.set_cached_anchor(orient, chosen_norm)
 
         # Tier 3: Full 2-stage Decision-1 locate fallback (guarantees recovery across any layout/animation)
@@ -476,6 +606,7 @@ class GboardChipStrategy:
                     chosen_norm = loc.point_norm
                     chosen_conf = loc.confidence
                     strategy_tier = "full_locate_fallback"
+                    chip_frame = frame
                     self.set_cached_anchor(orient, chosen_norm)
                     break
                 if attempt < self.max_locate_attempts and self.retry_wait_s > 0:
@@ -486,10 +617,10 @@ class GboardChipStrategy:
                 ok=False,
                 status="not_found",
                 method=self.name,
-                error_code="gboard_chip_not_found",
+                error_code="clipboard_chip_not_found",
                 summary=(
-                    "已写入剪贴板，但未在 Gboard 顶部工具栏检测到有效剪贴板建议条"
-                    "（请确认输入框已聚焦且 Gboard 键盘已展开，或显式改用 method='clipboard_ctrl_v'）。"
+                    "已写入剪贴板，但未在软键盘顶部工具栏检测到有效剪贴板建议条"
+                    "（请确认输入框已聚焦且软键盘已展开）。"
                 ),
                 data={
                     "method": self.name,
@@ -504,7 +635,42 @@ class GboardChipStrategy:
             )
 
         ctx.driver.tap(chosen_px[0], chosen_px[1])
-        time.sleep(0.12)
+        time.sleep(0.18 if (self.verify_paste_effect and not press_enter) else 0.12)
+
+        paste_check: dict[str, Any] = {"checked": False, "suspected_empty_paste": False}
+        if self.verify_paste_effect and not press_enter and text.strip() and chosen_norm is not None:
+            try:
+                post_tap_frame = ctx.driver.screenshot()
+                paste_check = detect_clipboard_paste_effect(chip_frame, post_tap_frame, chosen_norm)
+            except Exception:
+                paste_check = {"checked": False, "suspected_empty_paste": False}
+            if paste_check.get("suspected_empty_paste"):
+                return TextInputOutcome(
+                    ok=False,
+                    status="not_found",
+                    method=self.name,
+                    error_code="clipboard_paste_no_effect",
+                    summary=(
+                        "已点击软键盘顶部剪贴板建议胶囊，但上方输入框画面未发生变化"
+                        "（输入框可能已失焦或未接收剪贴板粘贴）；请重新聚焦输入框或点击输入区原生「粘贴」按钮。"
+                    ),
+                    data={
+                        "method": self.name,
+                        "strategy_tier": strategy_tier,
+                        "preview": preview,
+                        "length": len(text),
+                        "ime_visible": ime_visible,
+                        "chip_point_norm": chosen_norm,
+                        "chip_point_px": chosen_px,
+                        "chip_confidence": chosen_conf,
+                        "paste_effect_check": paste_check,
+                        "locate_attempts": attempts_trace,
+                        "locate_cost_usd": round(locate_cost, 6),
+                        "clipboard_ack": ack,
+                    },
+                    artifacts=artifacts,
+                )
+
         if press_enter:
             ctx.driver.press_key("enter")
 
@@ -512,7 +678,7 @@ class GboardChipStrategy:
             ok=True,
             status="ok",
             method=self.name,
-            summary=f"已通过 Gboard 剪贴板建议条点击粘贴 {len(text)} 字符（norm={chosen_norm}, tier={strategy_tier}）",
+            summary=f"已通过软键盘顶部剪贴板建议胶囊点击粘贴 {len(text)} 字符（norm={chosen_norm}, tier={strategy_tier}）",
             data={
                 "method": self.name,
                 "strategy_tier": strategy_tier,
@@ -524,6 +690,7 @@ class GboardChipStrategy:
                 "chip_point_norm": chosen_norm,
                 "chip_point_px": chosen_px,
                 "chip_confidence": chosen_conf,
+                "paste_effect_check": paste_check,
                 "locate_attempts": attempts_trace,
                 "locate_cost_usd": round(locate_cost, 6),
                 "clipboard_ack": ack,
@@ -574,7 +741,7 @@ ClipboardBridgeStrategy = ClipboardCtrlVStrategy
 
 
 class TypingStrategyStub:
-    """Reserved strategy for simulated character-by-character / HID typing (not implemented in M0)."""
+    """Reserved strategy for simulated character-by-character / HID typing (not yet implemented)."""
 
     name = "typing"
 
@@ -587,8 +754,8 @@ class TypingStrategyStub:
         press_enter: bool = False,
     ) -> TextInputOutcome:
         raise NotImplementedStrategyError(
-            "Simulated typing (`method='typing'`) is reserved for a future milestone (HID / IME typing) "
-            "and is not enabled in M0. Please retry with `method='gboard_chip'` or `method='clipboard_ctrl_v'`."
+            "Simulated typing (`method='typing'`) is reserved for future HID/IME typing "
+            "and is not enabled yet. Please use pure-touch clipboard chip input (`pure_touch_clipboard_chip`)."
         )
 
 
@@ -602,9 +769,10 @@ class TextInputRegistry:
         gboard = gboard_chip_strategy or GboardChipStrategy()
         ctrl_v = ctrl_v_strategy or ClipboardCtrlVStrategy()
         self._strategies: dict[str, TextInputStrategy] = {
+            "pure_touch_clipboard_chip": gboard,
             "gboard_chip": gboard,
             "clipboard_ctrl_v": ctrl_v,
-            # Default `clipboard` maps to pure-touch Gboard suggestion bar
+            # Default `clipboard` maps to pure-touch soft-keyboard suggestion bar
             "clipboard": gboard,
             "typing": TypingStrategyStub(),
         }
@@ -613,7 +781,7 @@ class TextInputRegistry:
         self._strategies[method] = strategy
 
     def available_methods(self) -> list[str]:
-        return sorted(self._strategies.keys())
+        return ["pure_touch_clipboard_chip"]
 
     def execute(
         self,
