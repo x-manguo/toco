@@ -1,0 +1,11 @@
+{
+  "name": "toco",
+  "displayName": "Toco Mobile Agent",
+  "version": "0.1.0",
+  "description": "Control an Android phone via MCP using Decision-1 high-precision visual localization, LAN clipboard text input, and progressive RunRecord trace inspection.",
+  "suggestedPrompts": [
+    "检查当前 Pixel 手机与剪贴板桥接状态并截一张当前屏幕",
+    "在手机上打开系统设置并查看当前电池状态",
+    "查看最近一次手机操作的 RunRecord 树状日志并排查异常节点"
+  ]
+}

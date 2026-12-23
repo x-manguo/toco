@@ -1,0 +1,28 @@
+persona_id: "generic_open_hid"
+description: "Reserved generic open-hardware HID profile (for future open-source releases)"
+
+usb_touch:
+  vid: 0x1209
+  pid: 0x70C0
+  bcd_device: 0x0100
+  manufacturer: "Toco"
+  product: "Toco HID Touch"
+  serial: "TOCO0001"
+  logical_max_x: 10800
+  logical_max_y: 10800
+  physical_width_001cm: 3450
+  physical_height_001cm: 1940
+  max_contacts: 5
+  poll_interval_ms: 2
+
+ble_keyboard:
+  enabled: true
+  device_name: "Toco HID Keyboard"
+  manufacturer: "Toco"
+  pnp_vendor_source: 0x02
+  vid: 0x1209
+  pid: 0x70C1
+  version: 0x0100
+  country_code: 0x21
+  initial_battery_pct: 90
+  mac_mode: "random_static_nvs"

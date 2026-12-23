@@ -1,0 +1,49 @@
+# Python & tooling
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# Local secrets & private credentials (NEVER commit)
+.env
+.env.*
+!.env.example
+.private/
+*.pem
+*.key
+
+# Runtime data, logs, SQLite DBs, captured frames & exported reports
+data/
+runs/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+device.lock
+*.lock
+!uv.lock
+
+# Local pending roadbooks (user-specific unpromoted drafts)
+knowledge_base/local/*
+!knowledge_base/local/.gitkeep
+!knowledge_base/local/pending/
+knowledge_base/local/pending/*
+!knowledge_base/local/pending/.gitkeep
+
+# ESP-IDF firmware build outputs
+firmware/build/
+firmware/managed_components/
+firmware/sdkconfig
+firmware/sdkconfig.old
+
+# OS & editor junk
+.DS_Store
+.vscode/
+.idea/

@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "toco-mobile": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "/path/to/toco",
+        "run",
+        "--extra",
+        "hardware",
+        "toco-mcp"
+      ],
+      "env": {
+        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        "TOCO_DRIVER": "hardware",
+        "TOCO_UVC_DEVICE_INDEX": "0",
+        "TOCO_MAX_SESSION_STEPS": "0"
+      }
+    }
+  }
+}
